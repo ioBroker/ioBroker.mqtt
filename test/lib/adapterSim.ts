@@ -30,6 +30,8 @@ export interface AdapterConfig {
     reconnectPeriod?: number;
     noSubscriptions?: boolean;
     noRetain?: boolean;
+    patterns?: string;
+    persistent?: boolean;
 }
 
 export default class AdapterSimulator {
