@@ -239,6 +239,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 ## Changelog
 ### **WORK IN PROGRESS**
 - (@Schimi1983) Server mode, QoS 1/2: MQTT 5 clients no longer get a message again while the connection stands, only after a reconnect with a kept session. After the client confirmed a QoS 2 message with PUBREC, only the PUBREL is repeated instead of the whole message. A message is marked as a duplicate only when it is really sent again. A QoS 2 message that a client sends twice, and a repeated PUBREL, are confirmed again instead of being ignored, so the client does not repeat them forever. Two QoS 2 messages completed at the same moment could deliver one twice and keep the other one in the queue
+- (@Schimi1983) Server mode: a client that sends nothing for 1.5 times its keep alive is now disconnected even if the broker keeps sending to it, and WebSocket clients are checked too (before they had no timeout at all). A connection that does not log in within 30 seconds is closed. When the instance stops, open connections are closed at once instead of after a 2 second wait
 
 ### 9.3.0 (2026-11-17)
 - (@GermanBluefox) Client mode reconnects after the broker refused the login (CONNACK error), e.g. while the broker is still starting (#703)
