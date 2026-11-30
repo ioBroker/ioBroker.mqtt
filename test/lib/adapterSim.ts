@@ -2,7 +2,7 @@ export interface AdapterConfig {
     prefix?: string;
     sendInterval?: number;
     publishOnSubscribe?: boolean;
-    sendOnStartInterval?: boolean;
+    sendOnStartInterval?: number | boolean;
     defaultQoS?: 0 | 1 | 2;
     extraSet?: boolean;
     debug?: boolean;

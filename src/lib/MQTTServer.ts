@@ -244,6 +244,8 @@ export default class MQTTServer {
 
     private readonly ignoredTopicsRegexes: RegExp[] = [];
     private readonly ignoredTopics: string[] = [];
+    private readonly noReplayTopicsRegexes: RegExp[] = [];
+    private readonly noReplayTopics: string[] = [];
     private readonly binaryTopicsRegexes: RegExp[] = [];
     private readonly binaryTopics: string[] = [];
     private readonly states: Record<string, ioBroker.State>;
@@ -265,6 +267,20 @@ export default class MQTTServer {
         if (ignored.patterns.length) {
             this.adapter.log.info(
                 `Ignoring topics: ${ignored.patterns.join(', ')} (RegExp: ${ignored.regexes.map(r => r.source).join(' ')})`,
+            );
+        }
+
+        const noReplay = parseTopicList(
+            this.config.noReplayTopics,
+            adapter,
+            this.config.prefix,
+            this.config.dotToUnderscore,
+        );
+        this.noReplayTopics = noReplay.patterns;
+        this.noReplayTopicsRegexes.push(...noReplay.regexes);
+        if (noReplay.patterns.length) {
+            this.adapter.log.info(
+                `Not replaying stored values of topics: ${noReplay.patterns.join(', ')} (RegExp: ${noReplay.regexes.map(r => r.source).join(' ')})`,
             );
         }
 
@@ -1336,6 +1352,17 @@ export default class MQTTServer {
         delivery: MessageDelivery = 'live',
     ): void {
         if (messageboxRegex.test(id)) {
+            return;
+        }
+
+        // Topics from "Do not replay" are never handed out as the value the broker already had
+        // (on subscribe and on connect). Live forwards pass, the callback keeps the chain of
+        // "publish own states on connect" going.
+        if (delivery === 'retained' && isIgnoredTopic(id, this.noReplayTopicsRegexes)) {
+            if (this.config.debug) {
+                this.adapter.log.debug(`Client [${client.id}] not replaying the stored value of "${id}"`);
+            }
+            cb?.(id);
             return;
         }
 
