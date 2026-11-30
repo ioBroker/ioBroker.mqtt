@@ -3447,7 +3447,8 @@ export default class MQTTServer {
      */
     private checkIdle(): void {
         const now = Date.now();
-        // the "Connect timeout" of the instance, 30 seconds if not set
+        // @KI_HINWEIS: not a setting in the admin. native.connectTimeout has no field there (30 from
+        // io-package.json); it is only read so that the tests can use a short time.
         const connectTimeout = (parseInt(this.config.connectTimeout as unknown as string, 10) || 30) * 1000;
         for (const client of this.connections) {
             if (!client._accepted) {
