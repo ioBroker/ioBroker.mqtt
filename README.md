@@ -43,6 +43,7 @@ This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](
 - **Force clean session** - Overwrite the client settings and clear or keep the session.
 - **Publish messages without "retain" flag** - Send messages to other clients without a retain flag (read more in the next paragraph)
 - **Ignored Topics** - You can provide certain topics that will be ignored by the broker. This is useful if you want to reduce some chatty clients. Entries are separated by comma (spaces around the comma are allowed) and can be written as ioBroker ID (`evcc.loadpoints.*.planSoc`, with or without `mqtt.0.`) or as MQTT topic filter (`homeassistant/#`, `instar/+/alarm`). `*` and `#` match any number of characters at any position, `+` exactly one level, and a trailing `.*` or `/#` also matches the parent itself. An entry without wildcard matches this topic and everything below it, but not a part of a name: `evcc` matches `evcc.site`, but not `evccTitle`, and to match a level at any position write `*.alarm.*`. The same rules apply to **Binary topics**.
+- **Do not replay topics** - Topics whose stored value is not sent to a client on subscribe (`Publish states on subscribe`) or on connect (`Publish own states on connect`). Messages published later are still forwarded. Use it for commands, which must not run again every time a device reconnects, e.g. `*.restart, *.listen`. Same syntax as "Ignored Topics"; empty by default, which changes nothing.
 
 The ioBroker MQTT-Broker in server mode only simulates the behavior of real MQTT-Broker (like Mosquitto), but it is not the same.
 Real MQTT-Broker normally does not save the values of the topics and just forwards the message to other subscribed clients.
@@ -238,6 +239,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (@NurPech) Server mode: new setting "Do not replay topics". The stored value of the listed topics is not sent to a client on subscribe or on connect, so a command published once (e.g. `restart`) is not executed again every time the device reconnects. Messages published later are still forwarded. The list is empty by default and nothing changes then (#709)
 - (@Schimi1983) Server mode, QoS 1/2: MQTT 5 clients no longer get a message again while the connection stands, only after a reconnect with a kept session. After the client confirmed a QoS 2 message with PUBREC, only the PUBREL is repeated instead of the whole message. A message is marked as a duplicate only when it is really sent again. A QoS 2 message that a client sends twice, and a repeated PUBREL, are confirmed again instead of being ignored, so the client does not repeat them forever. Two QoS 2 messages completed at the same moment could deliver one twice and keep the other one in the queue
 
 ### 9.3.0 (2026-11-17)

@@ -92,6 +92,8 @@
   "MQTT 5.0": "MQTT 5.0",
   "MQTT 3.1": "MQTT 3.1",
   "ignoredTopics_help": "Received topics matching these entries are ignored. Divided by comma, as ID ('evcc.loadpoints.*.planSoc') or MQTT filter ('homeassistant/#'). '*' and '#' match anything, '+' exactly one level. An entry without wildcard also covers everything below it",
+  "Do not replay topics:": "Do not replay topics:",
+  "noReplayTopics_help": "The stored value of these topics is not sent to a client that subscribes or connects, neither with \"Publish states on subscribe\" nor with \"Publish own states on connect\". Messages published later are still forwarded. Use it for commands (e.g. 'device/restart'), which must not run again on every connect. Divided by comma, as ID ('evcc.loadpoints.*.planSoc') or MQTT filter ('homeassistant/#'). '*' and '#' match anything, '+' exactly one level. An entry without wildcard also covers everything below it",
   "Binary topics (stored as files):": "Binary topics (stored as files):",
   "Payloads of these topics are stored as files in the file storage instead of states. The state holds the file URL. Wildcards allowed (divided by comma, e.g. 'valetudo/+/map,zigbee.*.image')": "Payloads of these topics are stored as files in the file storage instead of states. The state holds the file URL. Wildcards allowed (divided by comma, e.g. 'valetudo/+/map,zigbee.*.image')",
   "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)": "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)",

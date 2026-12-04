@@ -63,6 +63,8 @@ export interface MqttAdapterConfig {
     noRetain: boolean;
     doNotCheckPublicIP: boolean;
     ignoredTopics: string;
+    /** Topics whose stored value is not replayed on subscribe or on connect (server mode, #709) */
+    noReplayTopics: string;
     binaryTopics: string;
     doNotCreateClientObjects: boolean;
     /** Days without connection after which a client object is removed, 0 = never (#518) */
