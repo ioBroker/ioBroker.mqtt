@@ -1,8 +1,8 @@
 export interface AdapterConfig {
     prefix?: string;
     sendInterval?: number;
-    publishOnSubscribe?: boolean;
-    sendOnStartInterval?: boolean;
+    publishOnSubscribe?: boolean | 'all' | 'retained' | 'none';
+    sendOnStartInterval?: number | boolean;
     defaultQoS?: 0 | 1 | 2;
     extraSet?: boolean;
     debug?: boolean;
@@ -28,6 +28,7 @@ export interface AdapterConfig {
     removeClientsAfterDays?: number;
     reconnectPeriod?: number;
     noSubscriptions?: boolean;
+    noRetain?: boolean;
 }
 
 export default class AdapterSimulator {
