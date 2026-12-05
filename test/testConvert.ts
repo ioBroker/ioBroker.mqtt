@@ -15,6 +15,8 @@ const {
     isValidTopicFilter,
     plainAddress,
     publishDefaultFix,
+    replayMode,
+    publishOnSubscribeFix,
 } = require('../build/lib/common');
 
 // Minimal adapter stub – convertMessage only uses `log` (for the invalid-JSON debug branch).
@@ -476,5 +478,24 @@ describe('publishDefaultFix (#702)', () => {
     });
     it('does nothing on instance 0 (no restart)', () => {
         assert.strictEqual(publishDefaultFix('mqtt.0.*', 0, 'mqtt.0', false), null);
+    });
+});
+
+describe('replayMode and publishOnSubscribeFix (#314)', () => {
+    it('reads the select and the old checkbox value', () => {
+        assert.strictEqual(replayMode('all'), 'all');
+        assert.strictEqual(replayMode('retained'), 'retained');
+        assert.strictEqual(replayMode('none'), 'none');
+        assert.strictEqual(replayMode(true), 'all');
+        assert.strictEqual(replayMode('true'), 'all');
+        assert.strictEqual(replayMode(false), 'none');
+        assert.strictEqual(replayMode(undefined), 'none');
+    });
+    it('writes the old checkbox value once as the select value', () => {
+        assert.deepStrictEqual(publishOnSubscribeFix(true), { publishOnSubscribe: 'all' });
+        assert.deepStrictEqual(publishOnSubscribeFix(false), { publishOnSubscribe: 'none' });
+        assert.deepStrictEqual(publishOnSubscribeFix('false'), { publishOnSubscribe: 'none' });
+        assert.strictEqual(publishOnSubscribeFix('retained'), null);
+        assert.strictEqual(publishOnSubscribeFix('all'), null);
     });
 });
