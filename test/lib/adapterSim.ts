@@ -28,6 +28,8 @@ export interface AdapterConfig {
     removeClientsAfterDays?: number;
     reconnectPeriod?: number;
     noSubscriptions?: boolean;
+    patterns?: string;
+    persistent?: boolean;
 }
 
 export default class AdapterSimulator {

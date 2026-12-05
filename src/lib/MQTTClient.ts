@@ -140,7 +140,10 @@ export default class MQTTClient {
             );
         }
 
-        process.on('uncaughtException', err => this.adapter.log.error(`uncaughtException: ${err}`));
+        // No process.on('uncaughtException') here. In compact mode many adapters share one
+        // process: such a handler swallowed the errors of all of them, added one more listener with every
+        // start of the instance and was never removed. Errors of the MQTT connection arrive at
+        // client.on('error'); everything else is handled by js-controller / adapter-core.
         this.init();
     }
 
@@ -536,7 +539,11 @@ export default class MQTTClient {
 
                 let _topic;
                 if (!obj) {
+                    // skip this state and go on with the others; before, the first state without an
+                    // object stopped "Publish all states on start" for all following states
                     this.adapter.log.warn(`Cannot resolve topic name for ID: "${id}" (object not found)`);
+                    toPublish.shift();
+                    setImmediate(() => this.publishAllStates(toPublish));
                     return;
                 } else if (!obj.native || !obj.native.topic) {
                     _topic = convertID2topic(
@@ -596,6 +603,14 @@ export default class MQTTClient {
         }
     }
 
+    /**
+     * QoS for subscriptions: the configured default QoS (0, 1 or 2), 0 if it is not set or invalid.
+     */
+    private subscribeQos(): 0 | 1 | 2 {
+        const qos = parseInt(this.config.defaultQoS as unknown as string, 10);
+        return qos === 1 || qos === 2 ? qos : 0;
+    }
+
     private init(): void {
         const clientId = this.config.clientId;
         const _url = `${this.config.ssl ? 'mqtts' : 'mqtt'}://${this.config.url}${this.config.port ? `:${this.config.port}` : ''}`;
@@ -635,6 +650,12 @@ export default class MQTTClient {
                 reconnectOnConnackError: true,
                 connectTimeout: (this.config.connectTimeout || 30) * 1000 /* in milliseconds */,
                 clean: !this.config.persistent,
+                // MQTT 5 ends a session when the connection closes unless the client asks for a session
+                // expiry interval; without it "persistent session" had no effect with MQTT 5. The
+                // largest value means "never expires", like a persistent session of MQTT 3.1.1.
+                ...(this.config.persistent && this.protocolVersion === 5
+                    ? { properties: { sessionExpiryInterval: 0xffffffff } }
+                    : {}),
                 rejectUnauthorized:
                     this.config.rejectUnauthorized /* added option to disable certification validation */,
             };
@@ -1201,9 +1222,19 @@ export default class MQTTClient {
             }
 
             // subscribe current topics
+            // Subscribe with the configured default QoS: the subscription QoS is the highest QoS the
+            // broker uses towards us, so with QoS 0 a value sent with QoS 1/2 could be lost (MQTT-3.8.4-6)
+            const qos = this.subscribeQos();
             for (let i = 0; i < this.patterns.length; i++) {
                 this.adapter.log.info(`Subscribe on "${this.patterns[i]}"`);
-                this.client.subscribe(this.patterns[i]);
+                this.client.subscribe(this.patterns[i], { qos }, (err, granted) => {
+                    if (err) {
+                        this.adapter.log.warn(`Subscribe on "${this.patterns[i]}" failed: ${err.message}`);
+                    } else if (granted?.some(g => g.qos === 128)) {
+                        // 0x80: the broker refused the subscription (e.g. not allowed for this user)
+                        this.adapter.log.warn(`Broker refused the subscription on "${this.patterns[i]}"`);
+                    }
+                });
             }
 
             if (this.config.publishAllOnStart) {

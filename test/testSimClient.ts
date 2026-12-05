@@ -625,3 +625,99 @@ describe('MQTT client: do not subscribe', function () {
         );
     });
 });
+
+// Client mode details: subscription QoS, "publish all states on start" with a state without object,
+// persistent session with MQTT 5, no process-wide error handler. The broker is the adapter in server
+// mode, so the test can look at what it received.
+describe('MQTT client: subscription QoS, publish on start, MQTT 5 session', function () {
+    const Server = require('../build/lib/MQTTServer').default;
+    let brokerAdapter: Adapter;
+    let broker: any;
+    let brokerPort: number;
+    this.timeout(8000);
+
+    const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+    before('MQTT client (details): start broker', done => {
+        brokerPort = ++port;
+        brokerAdapter = new Adapter({ port: brokerPort, defaultQoS: 0, onchange: true });
+        broker = new Server(brokerAdapter, {});
+        setTimeout(done, 300);
+    });
+
+    after(done => {
+        broker.destroy(done);
+    });
+
+    it('subscribes with the configured default QoS', async () => {
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientQos1',
+            patterns: 'qos/#',
+            defaultQoS: 1,
+        });
+        const client = new Client(adapter, {});
+        await delay(800);
+        // the broker keeps one entry per filter and one for the same filter with its own namespace
+        const subs: { qos: number }[] = Object.values(broker.clients.clientQos1._subs);
+        client.destroy();
+        assert.ok(subs.length > 0, 'the client must have subscribed');
+        assert.deepStrictEqual(
+            subs.map(sub => sub.qos),
+            subs.map(() => 1),
+            'before, every subscription was made with QoS 0',
+        );
+    });
+
+    it('"publish all states on start" goes on after a state without object', async () => {
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientAllOnStart',
+            patterns: 'nothing/here',
+            publishAllOnStart: true,
+        });
+        await adapter.setForeignObjectAsync('mqtt.0.allstart.present', {
+            _id: 'mqtt.0.allstart.present',
+            type: 'state',
+            common: { name: 'present', type: 'number', role: 'value', read: true, write: true },
+            native: {},
+        });
+        // the first state has no object, so its topic cannot be resolved
+        const states: Record<string, ioBroker.State> = {
+            'mqtt.0.allstart.missing': { val: 1, ack: true, ts: Date.now(), lc: Date.now(), from: 'test', q: 0 },
+            'mqtt.0.allstart.present': { val: 7, ack: true, ts: Date.now(), lc: Date.now(), from: 'test', q: 0 },
+        };
+        const client = new Client(adapter, states);
+        await delay(1200);
+        client.destroy();
+        assert.strictEqual((await brokerAdapter.getStateAsync('allstart.present'))?.val, 7);
+    });
+
+    it('MQTT 5: a persistent session asks the broker to keep it', async () => {
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientV5Persistent',
+            patterns: 'v5p/#',
+            protocolVersion: 5,
+            persistent: true,
+        });
+        const client = new Client(adapter, {});
+        await delay(800);
+        const interval = broker.clients.clientV5Persistent?._sessionExpiryInterval;
+        client.destroy();
+        assert.strictEqual(interval, 0xffffffff, 'without the interval MQTT 5 ends the session with the connection');
+    });
+
+    it('does not install a process-wide "uncaughtException" handler', async () => {
+        const before = process.listenerCount('uncaughtException');
+        const adapter = new Adapter({ port: brokerPort, url: '127.0.0.1', clientId: 'clientNoHandler' });
+        const client = new Client(adapter, {});
+        await delay(300);
+        const after = process.listenerCount('uncaughtException');
+        client.destroy();
+        assert.strictEqual(after, before);
+    });
+});
