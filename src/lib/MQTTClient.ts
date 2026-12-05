@@ -140,7 +140,7 @@ export default class MQTTClient {
             );
         }
 
-        // @KI_HINWEIS: no process.on('uncaughtException') here. In compact mode many adapters share one
+        // No process.on('uncaughtException') here. In compact mode many adapters share one
         // process: such a handler swallowed the errors of all of them, added one more listener with every
         // start of the instance and was never removed. Errors of the MQTT connection arrive at
         // client.on('error'); everything else is handled by js-controller / adapter-core.
