@@ -406,7 +406,7 @@
     "sendStateObject": false,
     "webSocket": false,
     "maxTopicLength": 255,
-    "publishOnSubscribe": true,
+    "publishOnSubscribe": "all",
     "extraSet": false,
     "sendOnStartInterval": 2000,
     "sendInterval": 10,
