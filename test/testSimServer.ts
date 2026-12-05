@@ -3594,3 +3594,337 @@ describe('MQTT server: QoS 2 handshake and retransmission', function () {
         client.close();
     });
 });
+
+// What a client gets of the values the broker already has, on SUBSCRIBE and on connect (#314).
+// "all" sends every known value (the old checkbox on), "retained" only what was published with
+// RETAIN 1 (MQTT standard), "none" nothing. The value sent is always the current state.
+describe('MQTT server: values sent on subscribe and on connect', function () {
+    const mqtt = require('mqtt');
+    this.timeout(30000);
+    let suitePort: number;
+    let open: any[] = [];
+    let server: any = null;
+
+    function wait(ms: number): Promise<void> {
+        return new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
+
+    /**
+     * Starts a server with its own port, so every test gets fresh connections.
+     *
+     * @param config Settings of the instance
+     * @param adapter An adapter to reuse (keeps objects and files), otherwise a new one
+     * @returns The adapter and the states of the server
+     */
+    function start(config: Record<string, any>, adapter?: Adapter): { adapter: Adapter; states: Record<string, any> } {
+        suitePort = ++port;
+        const a = adapter || new Adapter({ port: suitePort, defaultQoS: 0, onchange: true, ...config });
+        a.config.port = suitePort;
+        const states: Record<string, any> = {};
+        server = new Server(a, states);
+        return { adapter: a, states };
+    }
+
+    function stop(): Promise<void> {
+        for (const client of open) {
+            try {
+                client.end(true);
+            } catch {
+                /* ignore */
+            }
+        }
+        open = [];
+        return new Promise<void>(resolve => {
+            if (!server) {
+                return resolve();
+            }
+            server.destroy(() => resolve());
+            server = null;
+        });
+    }
+
+    /**
+     * Connects a real mqtt.js client and remembers it for the cleanup.
+     *
+     * @param clientId The client id
+     * @param version The protocol level to announce
+     * @returns The connected client
+     */
+    function connect(clientId: string, version: 4 | 5 = 4): Promise<any> {
+        return new Promise((resolve, reject) => {
+            const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+                protocolId: 'MQTT',
+                protocolVersion: version,
+                clientId,
+                clean: true,
+                reconnectPeriod: 0,
+                connectTimeout: 5000,
+            });
+            open.push(client);
+            const timer = setTimeout(() => reject(new Error(`${clientId} did not connect`)), 8000);
+            client.on('connect', () => {
+                clearTimeout(timer);
+                resolve(client);
+            });
+            client.on('error', (e: Error) => {
+                clearTimeout(timer);
+                reject(e);
+            });
+        });
+    }
+
+    /**
+     * Records topic, payload and RETAIN flag of everything a client receives.
+     *
+     * @param client The receiving client
+     * @returns The (growing) list of received messages
+     */
+    function collect(client: any): { topic: string; payload: string; retain: boolean }[] {
+        const seen: { topic: string; payload: string; retain: boolean }[] = [];
+        client.on('message', (topic: string, payload: Buffer, packet: any) =>
+            seen.push({ topic, payload: payload.toString(), retain: !!packet.retain }),
+        );
+        return seen;
+    }
+
+    /** Publishes some values from a first client: one retained, one not */
+    async function publishValues(prefix: string): Promise<void> {
+        const publisher = await connect(`${prefix}Pub`);
+        await publisher.publishAsync(`${prefix}/ret`, 'r1', { retain: true });
+        await publisher.publishAsync(`${prefix}/plain`, 'p1', { retain: false });
+        await wait(300);
+    }
+
+    afterEach(() => stop());
+
+    it('"retained": only values published with RETAIN 1 are sent on subscribe', async () => {
+        start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        await publishValues('rmA');
+
+        const subscriber = await connect('rmASub');
+        const seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmA/#');
+        await wait(800);
+
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmA/ret'],
+            'the value published without RETAIN must not be replayed',
+        );
+        assert.strictEqual(seen[0].retain, true);
+    });
+
+    it('"retained": a later message without RETAIN keeps the topic retained, the current value is sent', async () => {
+        const { states } = start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        const publisher = await connect('rmBPub');
+        await publisher.publishAsync('rmB/t', 'first', { retain: true });
+        await wait(300);
+        await publisher.publishAsync('rmB/t', 'second', { retain: false });
+        await wait(300);
+        assert.strictEqual(states['mqtt.0.rmB.t'].val, 'second');
+
+        const subscriber = await connect('rmBSub');
+        const seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmB/t');
+        await wait(800);
+
+        assert.strictEqual(seen.length, 1);
+        assert.strictEqual(seen[0].payload, 'second', 'in ioBroker the state is the source of truth');
+    });
+
+    it('"retained": an empty retained message deletes the retained value', async () => {
+        start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        const publisher = await connect('rmCPub');
+        await publisher.publishAsync('rmC/t', 'v', { retain: true });
+        await wait(300);
+        await publisher.publishAsync('rmC/t', '', { retain: true });
+        await wait(300);
+
+        const subscriber = await connect('rmCSub');
+        const seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmC/#');
+        await wait(800);
+
+        assert.strictEqual(seen.length, 0, 'a deleted retained message must not be sent');
+    });
+
+    it('"retained": a value set in ioBroker counts as retained, unless "Publish without retain" is on', async () => {
+        const started = start({ publishOnSubscribe: 'retained' });
+        const adapter = started.adapter;
+        let states = started.states;
+        for (const id of ['javascript.0.rmD', 'mqtt.0.rmD.own']) {
+            await adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: { name: id, type: 'number', read: true, write: true, role: 'state' },
+                native: {},
+            });
+        }
+        await wait(200);
+        states['javascript.0.rmD'] = { val: 1, ack: false, from: 'system.adapter.javascript.0' };
+        server.onStateChange('javascript.0.rmD', states['javascript.0.rmD']);
+        states['mqtt.0.rmD.own'] = { val: 2, ack: false, from: 'system.adapter.javascript.0' };
+        server.onStateChange('mqtt.0.rmD.own', states['mqtt.0.rmD.own']);
+        await wait(100);
+
+        let subscriber = await connect('rmDSub');
+        let seen = collect(subscriber);
+        await subscriber.subscribeAsync('#');
+        await wait(800);
+        assert.deepStrictEqual(seen.map(m => m.topic).sort(), ['javascript/0/rmD', 'rmD/own']);
+
+        await stop();
+        adapter.config.noRetain = true;
+        ({ states } = start({}, adapter));
+        await wait(200);
+        states['javascript.0.rmD'] = { val: 1, ack: false, from: 'system.adapter.javascript.0' };
+        server.onStateChange('javascript.0.rmD', states['javascript.0.rmD']);
+        await wait(100);
+
+        subscriber = await connect('rmDSub2');
+        seen = collect(subscriber);
+        await subscriber.subscribeAsync('#');
+        await wait(800);
+        assert.strictEqual(seen.length, 0, 'a value published without RETAIN is not retained');
+    });
+
+    it('"all" (and the old checkbox value true): every known value is sent as before', async () => {
+        for (const setting of ['all', true]) {
+            start({ publishOnSubscribe: setting });
+            await wait(200);
+            await publishValues(`rmE${setting}`);
+
+            const subscriber = await connect(`rmE${setting}Sub`);
+            const seen = collect(subscriber);
+            await subscriber.subscribeAsync(`rmE${setting}/#`);
+            await wait(800);
+
+            assert.deepStrictEqual(seen.map(m => m.topic).sort(), [`rmE${setting}/plain`, `rmE${setting}/ret`]);
+            await stop();
+        }
+    });
+
+    it('"none" (and the old checkbox value false): nothing is sent on subscribe', async () => {
+        for (const setting of ['none', false]) {
+            start({ publishOnSubscribe: setting });
+            await wait(200);
+            await publishValues(`rmF${setting}`);
+
+            const subscriber = await connect(`rmF${setting}Sub`);
+            const seen = collect(subscriber);
+            await subscriber.subscribeAsync(`rmF${setting}/#`);
+            await wait(800);
+
+            assert.strictEqual(seen.length, 0);
+            await stop();
+        }
+    });
+
+    it('"Publish own states on connect" follows the same rule in mode "retained"', async () => {
+        const { states } = start({
+            publishOnSubscribe: 'retained',
+            publishAllOnStart: true,
+            sendOnStartInterval: 500,
+        });
+        await wait(200);
+        await publishValues('rmG');
+        assert.ok(states['mqtt.0.rmG.plain'], 'the value published without RETAIN is a known state');
+
+        // Retain Handling 2: nothing on subscribe, so only the values sent on connect arrive
+        const client = await connect('rmGOnStart', 5);
+        const seen = collect(client);
+        await client.subscribeAsync('rmG/#', { rh: 2 });
+        await wait(1200);
+
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmG/ret'],
+        );
+    });
+
+    it('MQTT 5 Retain Handling 1: the known value only for a new subscription', async () => {
+        start({ publishOnSubscribe: 'all' });
+        await wait(200);
+        await publishValues('rmH');
+
+        const client = await connect('rmHSub', 5);
+        const seen = collect(client);
+        await client.subscribeAsync({ 'rmH/ret': { qos: 0, rh: 1 }, 'rmH/#': { qos: 0, rh: 1 } });
+        await wait(800);
+        const first = seen.length;
+        assert.ok(first >= 2, 'a new subscription gets the known values');
+
+        seen.length = 0;
+        await client.subscribeAsync({ 'rmH/ret': { qos: 0, rh: 1 }, 'rmH/#': { qos: 0, rh: 1 } });
+        await wait(800);
+        assert.strictEqual(seen.length, 0, 'the same subscription again must not send the values again');
+
+        await client.subscribeAsync({ 'rmH/ret': { qos: 0, rh: 0 } });
+        await wait(800);
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmH/ret'],
+            'with Retain Handling 0 every SUBSCRIBE sends the value',
+        );
+    });
+
+    it('a second wildcard subscription does not send the values of the first one again', async () => {
+        start({ publishOnSubscribe: 'all' });
+        await wait(200);
+        const publisher = await connect('rmIPub');
+        await publisher.publishAsync('rmI/a/x', '1', { retain: true });
+        await publisher.publishAsync('rmI/b/x', '2', { retain: true });
+        await wait(300);
+
+        const client = await connect('rmISub');
+        const seen = collect(client);
+        await client.subscribeAsync('rmI/a/#');
+        await wait(800);
+        seen.length = 0;
+        await client.subscribeAsync('rmI/b/#');
+        await wait(800);
+
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmI/b/x'],
+        );
+    });
+
+    it('which topics are retained is kept over a restart, a broken file starts with an empty list', async () => {
+        const { adapter } = start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        await publishValues('rmJ');
+        await stop();
+        const stored = adapter.getStoredFile('mqtt.0', 'retained.json');
+        assert.ok(stored, 'the list must be written on unload');
+        assert.deepStrictEqual(JSON.parse(stored.toString()).retained, ['mqtt.0.rmJ.ret']);
+
+        // a restart knows the retained topic; the states come back from the States DB
+        let states: Record<string, any>;
+        ({ states } = start({}, adapter));
+        states['mqtt.0.rmJ.ret'] = { val: 'r1', ack: true };
+        states['mqtt.0.rmJ.plain'] = { val: 'p1', ack: true };
+        await wait(300);
+        let subscriber = await connect('rmJSub');
+        let seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmJ/#');
+        await wait(800);
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmJ/ret'],
+        );
+        await stop();
+
+        await adapter.writeFileAsync('mqtt.0', 'retained.json', '{broken');
+        ({ states } = start({}, adapter));
+        states['mqtt.0.rmJ.ret'] = { val: 'r1', ack: true };
+        await wait(300);
+        subscriber = await connect('rmJSub2');
+        seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmJ/#');
+        await wait(800);
+        assert.strictEqual(seen.length, 0, 'without a readable list nothing of this instance is retained');
+    });
+});
