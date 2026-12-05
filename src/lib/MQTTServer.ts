@@ -18,6 +18,8 @@ import {
     parseSharedTopic,
     isEmptyPayload,
     plainAddress,
+    replayMode,
+    type ReplayMode,
 } from './common';
 import type { ScramError } from './scram';
 import { createSalt, saltPassword, ScramExchange, SCRAM_SHA_256 } from './scram';
@@ -155,6 +157,11 @@ const TOPIC_ALIAS_MAXIMUM = 32;
  */
 const NO_LOCAL_WINDOW = 2000;
 
+/** File in the file storage of the instance that keeps which topics are retained (#314) */
+const RETAINED_FILE = 'retained.json';
+/** Changes of the retained topics are written at most this often (ms) */
+const RETAINED_SAVE_DELAY = 10000;
+
 /**
  * Why a message is sent to a client.
  *
@@ -247,6 +254,14 @@ export default class MQTTServer {
     private readonly binaryTopicsRegexes: RegExp[] = [];
     private readonly binaryTopics: string[] = [];
     private readonly states: Record<string, ioBroker.State>;
+    /** Which known values a client gets on SUBSCRIBE and on connect (#314) */
+    private readonly replayMode: ReplayMode;
+    // Whether the last value of a state counts as retained, i.e. may be replayed in mode
+    // "retained" (#314). Only states whose flag is known are listed; see isRetained().
+    private readonly retainFlags = new Map<string, boolean>();
+    private retainedSaveTimer: ioBroker.Timeout | undefined | null = null;
+    private retainedSaveFailed = false;
+    private readonly ownFrom: string;
 
     constructor(adapter: ioBroker.Adapter, states: Record<string, ioBroker.State>) {
         this.adapter = adapter;
@@ -282,6 +297,10 @@ export default class MQTTServer {
             );
         }
 
+        this.replayMode = replayMode(this.config.publishOnSubscribe);
+        this.ownFrom = `system.adapter.${this.adapter.namespace}`;
+        void this.loadRetainFlags();
+
         this.config.sendOnStartInterval = parseInt(this.config.sendOnStartInterval as unknown as string, 10) || 2000;
         this.config.sendInterval = parseInt(this.config.sendInterval as unknown as string, 10) || 0;
         this.init();
@@ -302,6 +321,12 @@ export default class MQTTServer {
             delete this.delayedWills[clientId];
         }
         this.persistentSessions = {};
+        // write the last changes of the retained topics (best effort, the adapter is unloading)
+        if (this.retainedSaveTimer) {
+            this.adapter.clearTimeout(this.retainedSaveTimer);
+            this.retainedSaveTimer = null;
+            void this.saveRetainFlags();
+        }
 
         let tasks = 0;
         // @KI_HINWEIS: destroy() runs while the adapter unloads; the adapter's own timers are cleared then,
@@ -399,6 +424,8 @@ export default class MQTTServer {
 
     onStateChange(id: string, state: ioBroker.State | null | undefined): void {
         this.adapter.log.debug(`onStateChange ${id}: ${JSON.stringify(state)}`);
+
+        this.noteIoBrokerChange(id, state);
 
         if (!this.server) {
             return;
@@ -1326,6 +1353,151 @@ export default class MQTTServer {
         this.deliver(client, message);
     }
 
+    /**
+     * Whether a value the broker already has may be sent to a client on SUBSCRIBE or on connect
+     * ("Publish own states on connect"). Live forwards do not pass here.
+     *
+     * @param client The receiving client
+     * @param id The state id
+     * @returns false if the value must not be replayed
+     */
+    private mayReplay(client: MqttClientConnection, id: string): boolean {
+        if (this.replayMode === 'retained' && !this.isRetained(id)) {
+            if (this.config.debug) {
+                this.adapter.log.debug(`Client [${client.id}] "${id}" is not retained, not replaying it`);
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * Whether the last value of a state counts as retained (#314). A value that a client published
+     * with RETAIN 1 is retained until the client deletes it with an empty retained message; a later
+     * message with RETAIN 0 does not change that (MQTT-3.3.1-12). The replayed value is always the
+     * current state, in ioBroker the state is the source of truth. A value set in ioBroker is
+     * published with RETAIN 1 unless "Publish messages without retain flag" is on, so a state from the
+     * "publish" mask counts as retained as long as no client published it without RETAIN.
+     *
+     * @param id The state id
+     * @returns Whether the value may be replayed in mode "retained"
+     */
+    private isRetained(id: string): boolean {
+        return this.retainFlags.get(id) ?? (!this.config.noRetain && !this.namespaceRegEx.test(id));
+    }
+
+    /**
+     * Remembers the RETAIN flag of a message a client published (#314).
+     *
+     * @param id The state id
+     * @param retain The RETAIN flag of the message
+     * @param empty Whether the payload is empty, which deletes a retained message (MQTT-3.3.1-10)
+     */
+    private noteClientPublish(id: string, retain: boolean, empty: boolean): void {
+        if (retain) {
+            this.setRetainFlag(id, !empty);
+        } else if (!this.retainFlags.get(id)) {
+            this.setRetainFlag(id, false);
+        }
+    }
+
+    /**
+     * Remembers that a state was changed in ioBroker (#314). Changes this instance wrote for a client
+     * come back here too (from = this instance) and are already handled by noteClientPublish().
+     *
+     * @param id The state id
+     * @param state The new state, or null/undefined if it was deleted
+     */
+    private noteIoBrokerChange(id: string, state: ioBroker.State | null | undefined): void {
+        if (!state) {
+            if (this.retainFlags.delete(id)) {
+                this.scheduleRetainSave();
+            }
+            return;
+        }
+        // without RETAIN a change does not replace the retained message (MQTT-3.3.1-12)
+        if (this.config.noRetain || (state.from === this.ownFrom && this.retainFlags.has(id))) {
+            return;
+        }
+        if (this.namespaceRegEx.test(id)) {
+            this.setRetainFlag(id, true);
+        } else if (this.retainFlags.delete(id)) {
+            // retained is the default for a state outside this instance, see isRetained()
+            this.scheduleRetainSave();
+        }
+    }
+
+    private setRetainFlag(id: string, retained: boolean): void {
+        if (this.retainFlags.get(id) !== retained) {
+            this.retainFlags.set(id, retained);
+            this.scheduleRetainSave();
+        }
+    }
+
+    /**
+     * Reads which topics are retained from the file storage. A missing or broken file starts with
+     * an empty list. Flags noted since the start are newer and are kept.
+     */
+    private async loadRetainFlags(): Promise<void> {
+        let data: { retained?: unknown; notRetained?: unknown };
+        try {
+            const res = await this.adapter.readFileAsync(this.adapter.namespace, RETAINED_FILE);
+            data = JSON.parse(res.file.toString());
+        } catch (e) {
+            this.adapter.log.debug(`No list of retained topics read, starting with an empty one: ${e as Error}`);
+            return;
+        }
+        for (const [list, retained] of [
+            [data?.retained, true],
+            [data?.notRetained, false],
+        ] as const) {
+            if (Array.isArray(list)) {
+                for (const id of list) {
+                    if (typeof id === 'string' && !this.retainFlags.has(id)) {
+                        this.retainFlags.set(id, retained);
+                    }
+                }
+            }
+        }
+    }
+
+    private scheduleRetainSave(): void {
+        this.retainedSaveTimer ||= this.adapter.setTimeout(() => {
+            this.retainedSaveTimer = null;
+            void this.saveRetainFlags();
+        }, RETAINED_SAVE_DELAY);
+    }
+
+    /**
+     * Writes which topics are retained to the file storage. Only what differs from the default of
+     * isRetained() is stored: retained states, and states outside this instance that are not.
+     */
+    private async saveRetainFlags(): Promise<void> {
+        const retained: string[] = [];
+        const notRetained: string[] = [];
+        for (const [id, flag] of this.retainFlags) {
+            if (flag) {
+                retained.push(id);
+            } else if (!this.namespaceRegEx.test(id)) {
+                notRetained.push(id);
+            }
+        }
+        try {
+            await this.adapter.writeFileAsync(
+                this.adapter.namespace,
+                RETAINED_FILE,
+                JSON.stringify({ retained, notRetained }),
+            );
+            this.retainedSaveFailed = false;
+        } catch (e) {
+            // logged once, a broken file storage would otherwise fill the log every few seconds
+            if (!this.retainedSaveFailed) {
+                this.retainedSaveFailed = true;
+                this.adapter.log.warn(`Cannot store the list of retained topics: ${e as Error}`);
+            }
+        }
+    }
+
     private sendState2Client(
         client: MqttClientConnection,
         id: string,
@@ -1336,6 +1508,11 @@ export default class MQTTServer {
         delivery: MessageDelivery = 'live',
     ): void {
         if (messageboxRegex.test(id)) {
+            return;
+        }
+
+        if (delivery === 'retained' && !this.mayReplay(client, id)) {
+            cb?.(id);
             return;
         }
 
@@ -1571,6 +1748,8 @@ export default class MQTTServer {
         if (ignoreClient.__secret) {
             this.lastPublisher[id] = { secret: ignoreClient.__secret, ts: Date.now() };
         }
+
+        this.noteClientPublish(id, retain, isEmptyPayload(message));
 
         if (expiryInterval) {
             this.messageExpiry[id] = Date.now() + expiryInterval * 1000;
@@ -3068,7 +3247,7 @@ export default class MQTTServer {
                         // Retain Handling 2 means the client does not want the value it already
                         // missed, only what is published from now on. A shared subscription never
                         // gets the stored value on subscribe either.
-                        const sendKnownValue = this.config.publishOnSubscribe && rh !== 2 && !shareName;
+                        const sendKnownValue = this.replayMode !== 'none' && rh !== 2 && !shareName;
 
                         if (shareName) {
                             // the group matches the IDs of the own namespace too, like a normal
@@ -3130,6 +3309,8 @@ export default class MQTTServer {
                             }
 
                             const exactRegex = new RegExp(pattern2RegEx(id, this.adapter, this.config.prefix));
+                            // Retain Handling 1: the known value only for a new subscription (MQTT-5.0 3.8.3.1)
+                            const subscribedBefore = !!client._subsID[this.topic2id[topic].id];
                             client._subsID[this.topic2id[topic].id] = {
                                 pattern: id,
                                 regex: exactRegex,
@@ -3143,7 +3324,7 @@ export default class MQTTServer {
 
                             this.adapter.log.debug(`Client [${client.id}] subscribes on "${this.topic2id[topic].id}"`);
 
-                            if (sendKnownValue) {
+                            if (sendKnownValue && !(rh === 1 && subscribedBefore)) {
                                 this.adapter.setTimeout(() => {
                                     this.adapter.log.debug(`Client [${client.id}] publishOnSubscribe`);
                                     this.sendState2Client(
@@ -3170,6 +3351,9 @@ export default class MQTTServer {
 
                             const { plain, namespaced } = this.filterRegExps(topic);
                             const namespacedTopic = `${this.adapter.namespace}/${topic}`;
+
+                            // Retain Handling 1: the known values only for a new subscription (MQTT-5.0 3.8.3.1)
+                            const subscribedBefore = !!client._subs[topic];
 
                             // A SUBSCRIBE to a filter that is already subscribed replaces it (MQTT-3.8.4-3),
                             // so the IDs the old one matched must not keep its QoS and options
@@ -3206,13 +3390,19 @@ export default class MQTTServer {
                                 `Client [${client.id}] subscribes on "${topic}"  with regex /${namespaced}/`,
                             );
 
-                            if (sendKnownValue) {
+                            if (sendKnownValue && !(rh === 1 && subscribedBefore)) {
+                                // only the values of this filter, not again those of the other
+                                // subscriptions of the client (MQTT-3.8.4-4)
+                                const newSubs = {
+                                    [topic]: client._subs[topic],
+                                    [namespacedTopic]: client._subs[namespacedTopic],
+                                };
                                 this.adapter.setTimeout(() => {
                                     this.adapter.log.debug(
                                         `Client [${client.id}] publishOnSubscribe send all known states`,
                                     );
                                     Object.keys(this.states).forEach(savedId => {
-                                        if (this.checkPattern(client._subs!, savedId)) {
+                                        if (this.checkPattern(newSubs, savedId)) {
                                             this.sendState2Client(
                                                 client,
                                                 savedId,
