@@ -13,6 +13,7 @@ export interface AdapterConfig {
     certificates?: { cert: string; key: string } | null;
     // Additional fields consumed by the adapter-under-test (MQTTClient / MQTTServer)
     url?: string;
+    connectTimeout?: number;
     clientId?: string;
     retransmitInterval?: number;
     retransmitCount?: number;
