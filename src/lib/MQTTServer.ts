@@ -120,6 +120,8 @@ type MqttClientConnection = MqttConnection & {
     _subs?: Record<string, MqttSubscription>;
     cleanSession?: boolean;
     _keepalive: number;
+    /** The CONNECT was accepted (CONNACK sent and registered as current connection) */
+    _accepted?: boolean;
     authenticated?: boolean;
     /** MQTT 5 topic aliases the client established on this connection (alias to topic) */
     _topicAliases?: Map<number, MqttTopic>;
@@ -234,6 +236,10 @@ export default class MQTTServer {
     } = {};
     private resending = false;
     private resendTimer: ioBroker.Interval | undefined | null = null;
+    /** Checks once per second all connections for the keep alive and for a missing CONNECT */
+    private idleTimer: ioBroker.Interval | undefined | null = null;
+    /** Every open connection, also those that did not send a CONNECT yet */
+    private readonly connections = new Set<MqttClientConnection>();
     private readonly verifiedObjects = {};
     private updateClientsTimeout: ioBroker.Timeout | undefined;
     private clientsCleanupTimer: ioBroker.Interval | undefined | null = null;
@@ -292,6 +298,19 @@ export default class MQTTServer {
             this.adapter.clearInterval(this.resendTimer);
             this.resendTimer = null;
         }
+        if (this.idleTimer) {
+            this.adapter.clearInterval(this.idleTimer);
+            this.idleTimer = null;
+        }
+        // close the open connections, otherwise server.close() waits for them until the safety timeout
+        for (const connection of this.connections) {
+            try {
+                connection.destroy();
+            } catch {
+                // already gone
+            }
+        }
+        this.connections.clear();
         if (this.clientsCleanupTimer) {
             this.adapter.clearInterval(this.clientsCleanupTimer);
             this.clientsCleanupTimer = null;
@@ -320,7 +339,7 @@ export default class MQTTServer {
             tasks++;
             // to release all resources
             this.server.close(() => {
-                console.log('all gone!');
+                this.adapter.log.debug('MQTT server closed');
                 if (!--tasks && cb) {
                     if (timeout) {
                         clearTimeout(timeout);
@@ -336,8 +355,10 @@ export default class MQTTServer {
         if (this.serverForWs) {
             tasks++;
             // to release all resources
+            this.serverWs?.close();
+            this.serverWs = null;
             this.serverForWs.close(() => {
-                console.log('all ws gone!');
+                this.adapter.log.debug('MQTT WebSocket server closed');
                 if (!--tasks && cb) {
                     if (timeout) {
                         clearTimeout(timeout);
@@ -2471,6 +2492,7 @@ export default class MQTTServer {
                 this.tlsErrorsLogged.delete(plainAddress(stream.remoteAddress) ?? '');
             }
             const client = new MqttConnection(ws ? wsStream(stream) : stream) as MqttClientConnection;
+            this.connections.add(client);
 
             // Store unique connection identifier
             client.__secret = `${Date.now()}_${Math.round(Math.random() * 10000)}`;
@@ -2630,6 +2652,7 @@ export default class MQTTServer {
                         });
                         client._scramServerFinal = undefined;
                         this.clients[client.id] = client;
+                        client._accepted = true;
                         this.updateClients();
 
                         // The client is back before its will was published, so it must not be sent
@@ -2718,13 +2741,11 @@ export default class MQTTServer {
                             }
                         }
 
-                        // set timeout for stream to 1,5 times keepalive [MQTT-3.1.2-24].
-                        if (!ws && client._keepalive !== 0) {
-                            const streamTimeoutSec = 1.5 * client._keepalive;
-                            stream.setTimeout(streamTimeoutSec * 1000);
-
+                        // The keep alive (1.5 times the interval, MQTT-3.1.2-24) is checked by checkIdle(),
+                        // for TCP and WebSocket alike, and only incoming packets count.
+                        if (client._keepalive) {
                             this.adapter.log.debug(
-                                `Client [${client.id}] with keepalive ${client._keepalive} set timeout to ${streamTimeoutSec} seconds`,
+                                `Client [${client.id}] with keepalive ${client._keepalive} set timeout to ${1.5 * client._keepalive} seconds`,
                             );
                         }
                     };
@@ -3397,8 +3418,8 @@ export default class MQTTServer {
             client.on('error', (e: Error) => this.clientClose(client, e.toString()));
             client.on('disconnect', () => this.clientClose(client, 'disconnected'));
 
-            // client lost without a close
-            stream.on('timeout', () => this.clientClose(client, 'timeout'));
+            // the keep alive is checked in checkIdle(); here only the bookkeeping of the open connections
+            client.on('close', () => this.connections.delete(client));
         });
 
         (server || (socket as Server))
@@ -3414,6 +3435,35 @@ export default class MQTTServer {
                     `Error starting MQTT (Setting up listener)${ws ? '-WebSocket' : ''}${ssl ? ' (Secure)' : ''}${this.config.user ? ' authenticated' : ''} server on ${bind || '0.0.0.0'}:${port}: ${err}`,
                 ),
             );
+    }
+
+    /**
+     * Runs once per second over all open connections:
+     * - a client that sent nothing for 1.5 times its keep alive is disconnected (MQTT-3.1.2-24). Only
+     *   incoming packets count, so a client that only receives is noticed too; before, the socket
+     *   timeout was also reset by our own writes, and WebSocket connections had no timeout at all.
+     * - a connection that did not complete its CONNECT within the connect timeout is closed, so half open
+     *   sockets (port scanners, a stuck authentication) do not stay forever.
+     */
+    private checkIdle(): void {
+        const now = Date.now();
+        // Not a setting in the admin: native.connectTimeout has no field there (30 from
+        // io-package.json); it is only read so that the tests can use a short time.
+        const connectTimeout = (parseInt(this.config.connectTimeout as unknown as string, 10) || 30) * 1000;
+        for (const client of this.connections) {
+            if (!client._accepted) {
+                if (now - client.openedAt > connectTimeout) {
+                    this.adapter.log.debug(
+                        `Connection from ${plainAddress(client.stream?.remoteAddress)} closed: no CONNECT within ${connectTimeout / 1000} seconds`,
+                    );
+                    this.connections.delete(client);
+                    client.destroy();
+                }
+            } else if (client._keepalive && now - client.lastIncoming > client._keepalive * 1500) {
+                this.connections.delete(client);
+                this.clientClose(client, 'timeout');
+            }
+        }
     }
 
     private checkResends(): void {
@@ -3589,6 +3639,7 @@ export default class MQTTServer {
             this.startListeners();
         }
 
+        this.idleTimer = this.adapter.setInterval(() => this.checkIdle(), 1000);
         this.resendTimer = this.adapter.setInterval(
             () => !this.resending && this.checkResends(),
             this.config.retransmitInterval || 2000,

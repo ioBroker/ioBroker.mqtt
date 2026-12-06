@@ -3594,3 +3594,163 @@ describe('MQTT server: QoS 2 handshake and retransmission', function () {
         client.close();
     });
 });
+
+// Keep alive and open connections: only incoming packets keep a connection alive (MQTT-3.1.2-24),
+// WebSocket connections are checked too, a connection without CONNECT is closed after the connect
+// timeout, and destroy() closes the open connections instead of waiting for them.
+describe('MQTT server: keep alive and open connections', function () {
+    const net = require('node:net');
+    const WebSocket = require('ws');
+    const Connection = require('../build/lib/MqttConnection').default;
+    let adapter: Adapter;
+    let server: any;
+    let suitePort: number;
+    this.timeout(10000);
+
+    const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+    /**
+     * Opens an MQTT connection that sends nothing by itself (no PINGREQ).
+     *
+     * @param clientId The client id
+     * @param keepalive Keep alive in seconds
+     * @param ws Connect over WebSocket instead of TCP
+     * @returns the connection and a promise that resolves when the broker closed it
+     */
+    function silentClient(
+        clientId: string,
+        keepalive: number,
+        ws = false,
+    ): Promise<{ connection: any; closed: Promise<void>; close: () => void }> {
+        return new Promise((resolve, reject) => {
+            let stream: any;
+            let socket: any;
+            if (ws) {
+                socket = new WebSocket(`ws://127.0.0.1:${suitePort + 1}`, 'mqtt');
+                stream = WebSocket.createWebSocketStream(socket);
+            } else {
+                stream = net.createConnection(suitePort, '127.0.0.1');
+            }
+            const connection = new Connection(stream);
+            // over WebSocket the broker closes the WebSocket itself
+            const closed = new Promise<void>(res => (ws ? socket : stream).on('close', () => res()));
+            stream.on('error', () => {
+                /* closed by the broker */
+            });
+            const start = (): void =>
+                connection.connect({ clientId, protocolId: 'MQTT', protocolVersion: 4, clean: true, keepalive });
+            if (ws) {
+                socket.on('open', start);
+            } else {
+                stream.on('connect', start);
+            }
+            connection.on('connack', () =>
+                resolve({
+                    connection,
+                    closed,
+                    close: () => {
+                        try {
+                            stream.destroy();
+                        } catch {
+                            /* ignore */
+                        }
+                    },
+                }),
+            );
+            setTimeout(() => reject(new Error('no connack')), 3000);
+        });
+    }
+
+    /** Resolves true if the promise settles within ms */
+    async function within(promise: Promise<void>, ms: number): Promise<boolean> {
+        return Promise.race([promise.then(() => true), delay(ms).then(() => false)]);
+    }
+
+    before('MQTT server (keep alive): Start server', done => {
+        suitePort = ++port;
+        port++; // WebSocket on the next port
+        adapter = new Adapter({ port: suitePort, webSocket: true, defaultQoS: 0, connectTimeout: 1 });
+        server = new Server(adapter, {});
+        setTimeout(done, 300);
+    });
+
+    after('MQTT server (keep alive): Stop server', done => {
+        server.destroy(done);
+    });
+
+    it('disconnects a client that only receives and never sends', async () => {
+        const client = await silentClient('onlyReceives', 1);
+        client.connection.subscribe({ messageId: 1, subscriptions: [{ topic: 'idle/#', qos: 0 }] });
+        await delay(100);
+        await adapter.setForeignObjectAsync('mqtt.0.idle.value', {
+            _id: 'mqtt.0.idle.value',
+            type: 'state',
+            common: { name: 'idle', type: 'number', role: 'value', read: true, write: true },
+            native: { topic: 'idle/value' },
+        });
+        // the broker keeps writing to the client; before, every write reset the socket timeout
+        let val = 0;
+        const timer = setInterval(() => server.onStateChange('mqtt.0.idle.value', { val: ++val, ack: true }), 200);
+        const closed = await within(client.closed, 4000);
+        clearInterval(timer);
+        client.close();
+        assert.ok(closed, 'a client that sends nothing for 1.5 x keep alive must be disconnected');
+        assert.strictEqual(server.clients.onlyReceives, undefined);
+    });
+
+    it('keeps a client that sends PINGREQ in time', async () => {
+        const client = await silentClient('pings', 1);
+        const timer = setInterval(() => client.connection.pingreq(), 500);
+        const closed = await within(client.closed, 3000);
+        clearInterval(timer);
+        client.close();
+        assert.ok(!closed, 'a client that pings must stay connected');
+    });
+
+    it('disconnects a silent WebSocket client too', async () => {
+        const client = await silentClient('silentWs', 1, true);
+        const closed = await within(client.closed, 4000);
+        client.close();
+        assert.ok(closed, 'WebSocket connections had no keep alive timeout at all');
+    });
+
+    it('closes a connection that sends no CONNECT within the connect timeout', async () => {
+        const socket = net.createConnection(suitePort, '127.0.0.1');
+        socket.on('error', () => {
+            /* closed by the broker */
+        });
+        const closed = new Promise<void>(resolve => socket.on('close', () => resolve()));
+        const result = await within(closed, 4000);
+        socket.destroy();
+        assert.ok(result, 'a socket without CONNECT stayed open');
+    });
+
+    it('destroy() closes the open connections and returns at once', async () => {
+        const otherPort = ++port;
+        const otherAdapter = new Adapter({ port: otherPort, defaultQoS: 0 });
+        const other = new Server(otherAdapter, {});
+        await delay(300);
+        const stream = net.createConnection(otherPort, '127.0.0.1');
+        stream.on('error', () => {
+            /* closed by the broker */
+        });
+        const connection = new Connection(stream);
+        await new Promise<void>(resolve => {
+            stream.on('connect', () =>
+                connection.connect({
+                    clientId: 'staysOpen',
+                    protocolId: 'MQTT',
+                    protocolVersion: 4,
+                    clean: true,
+                    keepalive: 60,
+                }),
+            );
+            connection.on('connack', () => resolve());
+        });
+        const start = Date.now();
+        await new Promise<void>(resolve => other.destroy(resolve));
+        const took = Date.now() - start;
+        stream.destroy();
+        assert.ok(took < 1500, `destroy() waited ${took} ms for the open connection`);
+    });
+});
