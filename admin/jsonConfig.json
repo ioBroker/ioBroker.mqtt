@@ -370,6 +370,19 @@
                     "delimiter": ",",
                     "help": "ignoredTopics_help"
                 },
+                "noReplayTopics": {
+                    "newLine": true,
+                    "type": "chips",
+                    "hidden": "data.type !== 'server'",
+                    "label": "Do not replay topics:",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12,
+                    "delimiter": ",",
+                    "help": "noReplayTopics_help"
+                },
                 "binaryTopics": {
                     "newLine": true,
                     "type": "chips",
