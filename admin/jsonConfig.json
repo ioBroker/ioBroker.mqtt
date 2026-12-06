@@ -455,7 +455,7 @@
                     "lg": 12,
                     "xl": 12,
                     "delimiter": ",",
-                    "help": "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)"
+                    "help": "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance). An entry with '!' in front is not published, e.g. '!javascript.0.private.*'"
                 },
                 "onchange": {
                     "newLine": true,

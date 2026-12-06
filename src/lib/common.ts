@@ -722,3 +722,38 @@ export function clientCertificateOptions(
         key: certificates.key,
     };
 }
+
+/**
+ * Splits the "publish" mask into the patterns to subscribe and the exclusions (#157).
+ *
+ * Entries are separated by comma. An entry with "!" in front excludes the states it matches from
+ * publishing, e.g. `javascript.0.*, !javascript.0.private.*`. Like "Ignored topics", an exclusion
+ * without wildcard also covers everything below it (`!javascript.0.private`). MQTT notation
+ * (`mqtt/0/#`) is taken as ioBroker notation (`mqtt.0.*`).
+ *
+ * @param mask the configured "publish" mask
+ * @returns the patterns to subscribe (with the entry as written) and the exclusions
+ */
+export function parsePublishMask(mask: string | undefined): {
+    patterns: { pattern: string; original: string }[];
+    exclusions: RegExp[];
+} {
+    const patterns: { pattern: string; original: string }[] = [];
+    const exclusions: RegExp[] = [];
+    for (const entry of (mask || '').split(',')) {
+        const exclude = entry.trim().startsWith('!');
+        const original = entry.trim().replace(/^!\s*/, '');
+        if (!original) {
+            continue;
+        }
+        // an ioBroker ID never contains "/", so "mqtt/0/#" has to become "mqtt.0.*" to match anything
+        const pattern = original.includes('#') ? original.replace(/\//g, '.').replace(/#/g, '*') : original;
+        if (exclude) {
+            const regex = idPattern2RegEx(pattern);
+            exclusions.push(new RegExp(/[*+]/.test(pattern) ? regex : `${regex.slice(0, -1)}(\\..*)?$`));
+        } else {
+            patterns.push({ pattern, original });
+        }
+    }
+    return { patterns, exclusions };
+}
