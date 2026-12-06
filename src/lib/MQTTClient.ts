@@ -70,6 +70,10 @@ export default class MQTTClient {
             message?:
                 | { message: string | number | boolean | Record<string, any>; isStateObject: false }
                 | { message: ioBroker.State; isStateObject: true };
+            /** Messages that arrived while the object of the topic was created */
+            queued?: { topic: MqttTopic; message: Buffer }[];
+            /** The topic gets no object (e.g. "Do not create new objects"), its messages are dropped */
+            ignored?: boolean;
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
@@ -606,6 +610,16 @@ export default class MQTTClient {
     /**
      * QoS for subscriptions: the configured default QoS (0, 1 or 2), 0 if it is not set or invalid.
      */
+    /**
+     * Marks a topic whose messages are dropped because it gets no object.
+     *
+     * @param topic The topic
+     */
+    private ignoreTopic(topic: MqttTopic): void {
+        this.topic2id[topic].ignored = true;
+        delete this.topic2id[topic].queued;
+    }
+
     private subscribeQos(): 0 | 1 | 2 {
         const qos = parseInt(this.config.defaultQoS as unknown as string, 10);
         return qos === 1 || qos === 2 ? qos : 0;
@@ -778,10 +792,11 @@ export default class MQTTClient {
         }
 
         // topic from MQTT broker received
-        this.client.on('message', async (topic: MqttTopic, message: Buffer): Promise<void> => {
+        const onMessage = async (topic: MqttTopic, message: Buffer): Promise<void> => {
             if (!topic) {
                 return;
             }
+            const receivedTopic = topic;
 
             let isAck = true;
 
@@ -875,6 +890,7 @@ export default class MQTTClient {
 
                         if (this.config.ignoreNewObjects) {
                             this.adapter.log.info(`Object ${id} ignored and not created`);
+                            this.ignoreTopic(topic);
                             return;
                         }
 
@@ -903,6 +919,7 @@ export default class MQTTClient {
                     this.adapter.log.debug(
                         `Ignore State update for ${stateObj._id} because this.adapter internal state.`,
                     );
+                    this.ignoreTopic(topic);
                     return;
                 }
 
@@ -918,6 +935,7 @@ export default class MQTTClient {
                 // @ts-expect-error file is deprecated but could happen
                 if (stateObj.common.type === 'file') {
                     this.adapter.log.warn('"file" type is deprecated. Please use "mixed" or "string" instead.');
+                    this.ignoreTopic(topic);
                     return;
                 }
                 const parsedMessage = convertMessage(
@@ -1047,24 +1065,32 @@ export default class MQTTClient {
                 }
 
                 delete this.topic2id[topic].processing;
+                const queued = this.topic2id[topic].queued;
+                delete this.topic2id[topic].queued;
 
                 // do not wait for the end of this function
                 ensureObjectStructure(this.adapter, stateObj._id, this.verifiedObjects).catch(e =>
                     this.adapter.log.error(`Cannot ensure object structure: ${e}`),
                 );
-            } else if (this.topic2id[topic].processing) {
-                if (this.config.debug) {
-                    this.adapter.log.debug(
-                        `Client received (but in process) "${topic}" (${typeof this.topic2id[topic].message?.message}): ${JSON.stringify(this.topic2id[topic].message)}`,
+
+                // The messages that arrived meanwhile, in their order. Not awaited one by one: each call
+                // runs up to its state write before the next starts, so a message arriving now cannot
+                // overtake them.
+                for (const entry of queued || []) {
+                    onMessage(entry.topic, entry.message).catch(err =>
+                        this.adapter.log.error(`Cannot process the message of "${entry.topic}": ${err as Error}`),
                     );
                 }
-                this.topic2id[topic].message = convertMessage(
-                    topic,
-                    message,
-                    this.adapter,
-                    this.config.parseCharCodes,
-                    this.config.payloadParsing,
-                );
+            } else if (this.topic2id[topic].processing) {
+                // The object of this topic is still being created. The message is handled afterwards,
+                // so the messages of a topic are written in the order they came (MQTT-4.6.0-6). Before,
+                // only the last one was kept and none of them was written.
+                if (!this.topic2id[topic].ignored) {
+                    if (this.config.debug) {
+                        this.adapter.log.debug(`Client received (but in process) "${topic}"`);
+                    }
+                    (this.topic2id[topic].queued ||= []).push({ topic: receivedTopic, message });
+                }
             } else {
                 if (!this.config.onchange) {
                     if (this.topic2id[topic].message) {
@@ -1191,6 +1217,11 @@ export default class MQTTClient {
                     }
                 }
             }
+        };
+        this.client.on('message', (topic: MqttTopic, message: Buffer): void => {
+            onMessage(topic, message).catch(err =>
+                this.adapter.log.error(`Cannot process the message of "${topic}": ${err as Error}`),
+            );
         });
 
         this.client.on('connect', () => {
