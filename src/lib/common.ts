@@ -2,6 +2,18 @@ import type { MqttClientID, MqttPattern, MqttTopic, PayloadParsing } from './typ
 
 const IOBROKER_STATE_PROPERTIES = ['val', 'ack', 'ts', 'q', 'lc', 'from', 'expire', 'user', 'c'];
 
+/**
+ * Whether an ID or mask lies in a namespace. Compared up to the next dot, so `mqtt.10.a` is not
+ * taken as part of `mqtt.1`.
+ *
+ * @param text ID or mask, e.g. `mqtt.1.a` or `mqtt.1.*`
+ * @param namespace e.g. `mqtt.1`
+ * @returns true for the namespace itself and everything below it
+ */
+function inNamespace(text: string | null | undefined, namespace: string): boolean {
+    return !!text && (text === namespace || text.startsWith(`${namespace}.`));
+}
+
 export function convertID2topic(
     id: string,
     pattern: MqttPattern | null,
@@ -14,13 +26,13 @@ export function convertID2topic(
     if (id.startsWith(removePrefix)) {
         id = id.substring(removePrefix.length);
     }
-    if (pattern?.startsWith(prefix + namespace)) {
+    if (inNamespace(pattern, prefix + namespace)) {
         topic = prefix + id;
-    } else if (pattern?.startsWith(namespace)) {
+    } else if (inNamespace(pattern, namespace)) {
         topic = id;
     } else if (prefix && pattern?.startsWith(prefix)) {
         topic = prefix + id; // .substring(namespace.length + 1);
-    } else if (id.startsWith(namespace)) {
+    } else if (id.startsWith(`${namespace}.`)) {
         topic = (prefix || '') + id.substring(namespace.length + 1);
     } else {
         topic = (prefix || '') + id;
@@ -452,7 +464,7 @@ export function convertTopic2id(
         topic = topic.substring(0, topic.length - 1);
     }
 
-    if (!dontCutNamespace && topic.startsWith(namespace)) {
+    if (!dontCutNamespace && topic.startsWith(`${namespace}.`)) {
         topic = topic.substring(namespace.length + 1);
     }
     // If someone sent a training / we remove it
@@ -647,7 +659,7 @@ export function publishDefaultFix(
     namespace: string,
     checked: boolean | undefined,
 ): { publish?: string; publishDefaultChecked: true } | null {
-    // @KI_HINWEIS Instance 0 gets no marker and no restart: for it the default already is its own namespace
+    // Instance 0 gets no marker and no restart: for it the default already is its own namespace
     if (checked || !instance) {
         return null;
     }
