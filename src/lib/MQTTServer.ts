@@ -256,6 +256,8 @@ export default class MQTTServer {
 
     private readonly ignoredTopicsRegexes: RegExp[] = [];
     private readonly ignoredTopics: string[] = [];
+    private readonly noReplayTopicsRegexes: RegExp[] = [];
+    private readonly noReplayTopics: string[] = [];
     private readonly binaryTopicsRegexes: RegExp[] = [];
     private readonly binaryTopics: string[] = [];
     private readonly states: Record<string, ioBroker.State>;
@@ -285,6 +287,20 @@ export default class MQTTServer {
         if (ignored.patterns.length) {
             this.adapter.log.info(
                 `Ignoring topics: ${ignored.patterns.join(', ')} (RegExp: ${ignored.regexes.map(r => r.source).join(' ')})`,
+            );
+        }
+
+        const noReplay = parseTopicList(
+            this.config.noReplayTopics,
+            adapter,
+            this.config.prefix,
+            this.config.dotToUnderscore,
+        );
+        this.noReplayTopics = noReplay.patterns;
+        this.noReplayTopicsRegexes.push(...noReplay.regexes);
+        if (noReplay.patterns.length) {
+            this.adapter.log.info(
+                `Not replaying stored values of topics: ${noReplay.patterns.join(', ')} (RegExp: ${noReplay.regexes.map(r => r.source).join(' ')})`,
             );
         }
 
@@ -1382,6 +1398,14 @@ export default class MQTTServer {
      * @returns false if the value must not be replayed
      */
     private mayReplay(client: MqttClientConnection, id: string): boolean {
+        // "Do not replay topics" (#709): never handed out as the value the broker already had, in
+        // every mode. Live forwards do not pass here.
+        if (isIgnoredTopic(id, this.noReplayTopicsRegexes)) {
+            if (this.config.debug) {
+                this.adapter.log.debug(`Client [${client.id}] not replaying the stored value of "${id}"`);
+            }
+            return false;
+        }
         if (this.replayMode === 'retained' && !this.isRetained(id)) {
             if (this.config.debug) {
                 this.adapter.log.debug(`Client [${client.id}] "${id}" is not retained, not replaying it`);

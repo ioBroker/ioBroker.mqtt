@@ -2466,6 +2466,176 @@ describe('MQTT server: ignored topics', function () {
     });
 });
 
+// "Do not replay topics": the stored value of a command topic (e.g. "restart") must not be handed
+// out again on subscribe or on connect, otherwise a device runs it on every reconnect (#709).
+// Messages published later still have to pass.
+describe('MQTT server: topics that are not replayed', function () {
+    const mqtt = require('mqtt');
+    this.timeout(20000);
+    const open: any[] = [];
+    let adapter: Adapter;
+    let server: any;
+    let suitePort: number;
+    let states: Record<string, any>;
+
+    function wait(ms: number): Promise<void> {
+        return new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
+
+    /**
+     * Starts a server that already knows a command and a normal value, the command first.
+     * The order matters for "publish own states on connect", which sends one state after the other.
+     *
+     * @param config The settings of this suite
+     */
+    async function start(config: Record<string, any>): Promise<void> {
+        suitePort = ++port;
+        states = {};
+        adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true, sendOnStartInterval: 200, ...config });
+        server = new Server(adapter, states);
+        await wait(300);
+        for (const name of ['restart', 'volume']) {
+            const id = `mqtt.0.noreplay.dev.${name}`;
+            states[id] = { val: 'stored', ack: true };
+            await adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: { name, type: 'string', read: true, write: true, role: 'variable' },
+                native: { topic: `noreplay/dev/${name}` },
+            });
+            await adapter.setForeignStateAsync(id, 'stored');
+        }
+    }
+
+    function stop(done: () => void): void {
+        for (const client of open.splice(0)) {
+            try {
+                client.end(true);
+            } catch {
+                /* ignore */
+            }
+        }
+        server.destroy(done);
+    }
+
+    /**
+     * Connects a real mqtt.js client (MQTT 3.1.1) and remembers it for the cleanup.
+     *
+     * @param clientId The client id
+     * @returns The connected client
+     */
+    function connect(clientId: string): Promise<any> {
+        return new Promise((resolve, reject) => {
+            const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+                protocolVersion: 4,
+                clientId,
+                clean: true,
+                reconnectPeriod: 0,
+                connectTimeout: 5000,
+            });
+            open.push(client);
+            const timer = setTimeout(() => reject(new Error(`${clientId} did not connect`)), 8000);
+            client.on('connect', () => {
+                clearTimeout(timer);
+                resolve(client);
+            });
+            client.on('error', (e: Error) => {
+                clearTimeout(timer);
+                reject(e);
+            });
+        });
+    }
+
+    /**
+     * Records the topics a client receives.
+     *
+     * @param client The receiving client
+     * @returns The (growing) list of received topics
+     */
+    function collect(client: any): string[] {
+        const seen: string[] = [];
+        client.on('message', (topic: string) => seen.push(topic));
+        return seen;
+    }
+
+    describe('on subscribe', () => {
+        before('MQTT server (no replay): Start server', () =>
+            start({ publishOnSubscribe: true, noReplayTopics: '*.restart' }),
+        );
+        after('MQTT server (no replay): Stop server', stop);
+
+        it('does not replay the stored value of an excluded topic, but of all others', async () => {
+            const client = await connect('noReplayExact');
+            const seen = collect(client);
+            await client.subscribeAsync(['noreplay/dev/restart', 'noreplay/dev/volume']);
+            await wait(900);
+
+            assert.ok(seen.includes('noreplay/dev/volume'), 'the other topic must still be replayed');
+            assert.ok(!seen.includes('noreplay/dev/restart'), 'the excluded topic must not be replayed');
+        });
+
+        it('applies to a wildcard subscription too', async () => {
+            const client = await connect('noReplayWildcard');
+            const seen = collect(client);
+            await client.subscribeAsync('noreplay/#');
+            await wait(900);
+
+            assert.ok(seen.includes('noreplay/dev/volume'), 'the other topic must still be replayed');
+            assert.ok(!seen.includes('noreplay/dev/restart'), 'the excluded topic must not be replayed');
+        });
+
+        it('still forwards a message that is published later', async () => {
+            const subscriber = await connect('noReplayLiveSub');
+            const seen = collect(subscriber);
+            await subscriber.subscribeAsync('noreplay/#');
+            await wait(700);
+            seen.length = 0;
+
+            const publisher = await connect('noReplayLivePub');
+            await publisher.publishAsync('noreplay/dev/restart', 'now');
+            await wait(900);
+
+            assert.ok(seen.includes('noreplay/dev/restart'), 'a live message must not be filtered');
+        });
+    });
+
+    describe('on connect', () => {
+        before('MQTT server (no replay, connect): Start server', () =>
+            start({ publishAllOnStart: true, noReplayTopics: 'noreplay.dev.restart' }),
+        );
+        after('MQTT server (no replay, connect): Stop server', stop);
+
+        it('skips the excluded topic and goes on with the next one', async () => {
+            const client = await connect('noReplayOnStart');
+            const seen = collect(client);
+            await client.subscribeAsync('noreplay/#');
+            await wait(1500);
+
+            assert.ok(
+                seen.includes('noreplay/dev/volume'),
+                'the state after the excluded one must still be sent (the chain must go on)',
+            );
+            assert.ok(!seen.includes('noreplay/dev/restart'), 'the excluded topic must not be sent on connect');
+        });
+    });
+
+    describe('with an empty list', () => {
+        before('MQTT server (no replay, empty): Start server', () =>
+            start({ publishOnSubscribe: true, publishAllOnStart: true, noReplayTopics: '' }),
+        );
+        after('MQTT server (no replay, empty): Stop server', stop);
+
+        it('replays everything like before', async () => {
+            const client = await connect('noReplayEmpty');
+            const seen = collect(client);
+            await client.subscribeAsync('noreplay/#');
+            await wait(1500);
+
+            assert.ok(seen.includes('noreplay/dev/restart'), 'nothing is excluded, the command is replayed');
+            assert.ok(seen.includes('noreplay/dev/volume'), 'nothing is excluded, the value is replayed');
+        });
+    });
+});
+
 // A client ID with characters that are not allowed in an object ID (here binary data and "*")
 // must still get a valid "info.clients" object instead of "Cannot update client objects: Invalid ID" (#493).
 describe('MQTT server: client objects for unusual client IDs', function () {
