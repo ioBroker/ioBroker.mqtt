@@ -1,4 +1,5 @@
 import { Adapter, Credentials, type AdapterOptions } from '@iobroker/adapter-core';
+import type { connect as mqttConnect } from 'mqtt';
 import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
@@ -359,7 +360,15 @@ class MQTT extends Adapter {
      * @param obj The `test` message: `url`, `port`, `ssl` and either `user`/`pass` or `credentialId`
      */
     async testConnection(obj: ioBroker.Message): Promise<void> {
-        const { connect } = await import('mqtt');
+        // MQTT.js is loaded only here (and in client mode); if that fails, the admin still gets an answer
+        let connect: typeof mqttConnect;
+        try {
+            ({ connect } = await import('mqtt'));
+        } catch (e) {
+            this.log.warn(`Error on mqtt test: cannot load MQTT.js: ${(e as Error).message}`);
+            this.sendTo(obj.from, obj.command, 'error', obj.callback);
+            return;
+        }
         let user: string = obj.message.user || '';
         let pass: string = obj.message.pass || '';
         if (obj.message.credentialId) {
