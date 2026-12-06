@@ -34,6 +34,7 @@ This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](
 - **Mask to publish own states** - Pattern to filter ioBroker states, which will be sent to clients. You can use wildcards to specify a group of messages, e.g., `*.memRss, mqtt.0.*` to get all memory states of all adapters and all states of adapter `mqtt.0`. A new instance shows `mqtt.0.*` here; on its first start this is changed to the own instance (e.g. `mqtt.2.*`)
 - **Publish only on change** - New messages will be sent to a client only if the state value changes. Every message sent by the client will be accepted, even if the value does not change.
 - **Publish own states on connect** - by every client connection the all known states will be sent to a client (defined by the state mask), to tell him which states the ioBroker has.
+- **On subscribe send** - What a client gets right after it subscribes to a topic: *All known values* (every value ioBroker has, the default), *Only retained values* (like other MQTT brokers: only values that were published with the "retain" flag or set in ioBroker, so a command that was sent without "retain" is not repeated every time the device reconnects) or *Nothing*. *Only retained values* applies to **Publish own states on connect** too. Up to version 9.3.0 this was the checkbox "Publish states on subscribe": on becomes *All known values*, off becomes *Nothing*.
 - **Prefix for all topics** - if set, every sent topic will be prepended with this prefix, e.g., if prefix `iobroker/` all states will have names like `**iobroker**/mqtt/0/connected`
 - **Trace output for every message** - Debug outputs.
 - **Send states (ack=true) too** - Normally only the states/commands with `ack=false` will be sent to partner. If this flag is set, every state independent of ack will be sent to partner. 
@@ -43,6 +44,7 @@ This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](
 - **Force clean session** - Overwrite the client settings and clear or keep the session.
 - **Publish messages without "retain" flag** - Send messages to other clients without a retain flag (read more in the next paragraph)
 - **Ignored Topics** - You can provide certain topics that will be ignored by the broker. This is useful if you want to reduce some chatty clients. Entries are separated by comma (spaces around the comma are allowed) and can be written as ioBroker ID (`evcc.loadpoints.*.planSoc`, with or without `mqtt.0.`) or as MQTT topic filter (`homeassistant/#`, `instar/+/alarm`). `*` and `#` match any number of characters at any position, `+` exactly one level, and a trailing `.*` or `/#` also matches the parent itself. An entry without wildcard matches this topic and everything below it, but not a part of a name: `evcc` matches `evcc.site`, but not `evccTitle`, and to match a level at any position write `*.alarm.*`. The same rules apply to **Binary topics**.
+- **Do not replay topics** - Topics whose stored value is not sent to a client on subscribe (**On subscribe send**, in every mode) or on connect (**Publish own states on connect**). Messages published later are still forwarded. Use it for commands, which must not run again every time a device reconnects, e.g. `*.restart, *.listen`. Same syntax as "Ignored Topics"; empty by default, which changes nothing.
 
 The ioBroker MQTT-Broker in server mode only simulates the behavior of real MQTT-Broker (like Mosquitto), but it is not the same.
 Real MQTT-Broker normally does not save the values of the topics and just forwards the message to other subscribed clients.
@@ -74,7 +76,7 @@ Supported MQTT 5 features:
 - Reason codes on CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK and UNSUBACK
 - **Topic aliases** - up to 32 per connection, announced in the CONNACK
 - **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active
-- **Subscription option "Retain Handling"** - `2` tells the broker not to send the value it already has on subscribe, which otherwise happens when "Publish own states on connect" is enabled
+- **Subscription option "Retain Handling"** - `1` sends the value the broker already has only for a new subscription, not again when the client subscribes to the same filter once more, `2` tells the broker not to send the value it already has on subscribe, which otherwise happens when "Publish own states on connect" is enabled
 - **Subscription option "Retain As Published"** - the RETAIN flag of a message forwarded to a MQTT 5 subscriber follows the standard: a value the broker delivers because the subscription was just established is retained, everything forwarded afterwards has RETAIN `0` unless the subscription asked to keep the flag it was published with
 - **Session Expiry Interval** - replaces the "clean session" flag: `0` (or no value) ends the session with the connection, a larger value keeps it. The "Force clean session" setting still overrules it.
 - **Subscription identifiers** - a client learns on every message which of its subscriptions matched
@@ -120,17 +122,17 @@ and "Retain As Published".
 - **Password** - if the username is not empty, the password must be set. It can be empty.
 - **Password confirmation** - repeat here the password.
 - **MQTT version** - Protocol level used to connect to the broker: MQTT 3.1.1 (default), MQTT 5.0 or the legacy MQTT 3.1. If the broker refuses the selected version, the adapter logs a warning and falls back to MQTT 3.1.1.
-- **Subscribe Patterns** - Subscribe by the pattern. See the chapter "Examples of using wildcards" to define the pattern. '#' to subscribe for all topics. `mqtt/0/#,javascript/#` to subscribe for states of `mqtt.0` and `javascript`. An empty field also subscribes to all topics
+- **Subscribe Patterns** - Subscribe by the pattern. See the chapter "Examples of using wildcards" to define the pattern. '#' to subscribe for all topics. `mqtt/0/#,javascript/#` to subscribe for states of `mqtt.0` and `javascript`. An empty field also subscribes to all topics. The topics are subscribed with the "Default QoS" of the instance; if the broker refuses a subscription, the log shows a warning
 - **Do not subscribe** - The adapter subscribes to nothing and only sends ioBroker states to the broker. Use it if ioBroker should only report values
 - **Publish only on change** - Store incoming messages only if the payload differs from the actual stored.
 - **Mask to publish own states** - Mask for states, that must be published to broker. '*' - to publish all states. 'io.yr.*,io.hm-rpc.0.*' to publish states of `yr` and `hm-rpc` adapter. A new instance shows `mqtt.0.*` here; on its first start this is changed to the own instance (e.g. `mqtt.2.*`)  
-- **Publish all states at start** - Publish all states (defined by the state mask) every time by connection establishment to announce own available states and their values.
+- **Publish all states at start** - Publish all states (defined by the state mask) every time by connection establishment to announce own available states and their values. A state whose object is missing is skipped with a warning.
 - **Prefix for topics** - The prefix can be defined for own states. Like `/var/ioBroker/`. Name of topics will be, for example, published with the name `/var/ioBroker/ping/192-168-1-5`.
 - **Test connection** - Press the button to check the connection to broker. Adapter must be enabled before.
 - **Send states (ack=true) too** - Normally only the states/commands with `ack=false` will be sent to partner. If this flag is set, every state independent of ack will be sent to a partner. 
 - **Use different topic names for set and get** - if active, so every state will have two topics: `adapter/instance/stateName` and `adapter/instance/stateName/set`. In this case, a topic with `/set` will be used to send non acknowledged commands (ack: false) and topic without `/set` to receive state updates (with ack: true).
 - **Send state object as mqtt message** - The client sends the states as parsed string JSON objects to the broker (example parsed string JSON object: `{"val":true,"ack":true,"ts":1584690242021,"q":0,"from":"system.adapter.deconz.0","user":"system.user.admin","lc":1584624242021,"expire":true}`); if not the values `states.val` is sent as a single value (example state.val as single value: `true`)
-- **Persistent Session** - When checked, the broker saves the session information of the adapter. This means it tracks which messages have been sent/received by the adapter (only QoS Level 1 and 2) and to which topics the adapter has subscribed. This information survives a disconnect and reconnect of the adapter.
+- **Persistent Session** - When checked, the broker saves the session information of the adapter. This means it tracks which messages have been sent/received by the adapter (only QoS Level 1 and 2) and to which topics the adapter has subscribed. This information survives a disconnect and reconnect of the adapter. This also works with MQTT 5.
 
 ### Credentials
 Instead of typing user name and password into every instance, they can be stored once in the central
@@ -224,10 +226,10 @@ You can disable the creation of the client objects in the instance settings. (**
 
 Objects of clients that have not been connected for some days are removed automatically (**Remove client objects after**, default 7 days, `0` = never). This matters for devices that use a new client ID for every connection: without it, they leave a new object behind each time. The cleanup runs when the instance starts and then once a day. Objects for which you have switched on logging (e.g. History or InfluxDB) are kept.
 
-## Todo
-* Implement resend of `QoS 2` messages after a while.
-  Whenever a packet gets lost on the way, the sender is responsible for resending the last message after a reasonable amount of time. This is true when the sender is a MQTT client and also when a MQTT broker sends a message.
+### Messages with QoS 1 and 2
+In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is sent again: to MQTT 3.1.1 clients every 2 seconds while the connection stands, to MQTT 5 clients only when they connect again and keep their session (MQTT 5 does not allow sending it again on the same connection). A message that is sent again is marked as a duplicate, so the client can recognize it.
 
+## Todo
 * queue packets with `QoS 1/2` for the offline clients with the persistent session.
   [Read here](https://www.hivemq.com/blog/mqtt-essentials-part-7-persistent-session-queuing-messages)
 
@@ -237,6 +239,13 @@ Objects of clients that have not been connected for some days are removed automa
 -->
 
 ## Changelog
+### **WORK IN PROGRESS**
+- (@NurPech) Server mode: new setting "Do not replay topics". The stored value of the listed topics is not sent to a client on subscribe or on connect, so a command published once (e.g. `restart`) is not executed again every time the device reconnects. Messages published later are still forwarded. The list is empty by default and nothing changes then (#709)
+- (@Schimi1983) Client mode: the topics are subscribed with the "Default QoS" (before always QoS 0), and a refused subscription is logged. "Publish all states at start" no longer stops at the first state without object. "Persistent session" now also works with MQTT 5. The adapter no longer installs a process-wide handler for uncaught errors, which in compact mode swallowed the errors of all adapters in the same process
+- (@Schimi1983) Server mode: the checkbox "Publish states on subscribe" becomes the select "On subscribe send" with *All known values* (as before with the checkbox on, stays the default), *Only retained values* (MQTT standard: a value that a client published without "retain", e.g. a command, is no longer sent again on subscribe or with "Publish own states on connect") and *Nothing*. The existing setting is taken over. MQTT 5 "Retain Handling 1" is supported, and a second wildcard subscription no longer sends the values of the other subscriptions of the client again. The instance creates its own folder for files, which they need to be stored (#314, #709)
+- (@Schimi1983) Server mode, QoS 1/2: MQTT 5 clients no longer get a message again while the connection stands, only after a reconnect with a kept session. After the client confirmed a QoS 2 message with PUBREC, only the PUBREL is repeated instead of the whole message. A message is marked as a duplicate only when it is really sent again. A QoS 2 message that a client sends twice, and a repeated PUBREL, are confirmed again instead of being ignored, so the client does not repeat them forever. Two QoS 2 messages completed at the same moment could deliver one twice and keep the other one in the queue
+- (@Schimi1983) Server mode: a client that sends nothing for 1.5 times its keep alive is now disconnected even if the broker keeps sending to it, and WebSocket clients are checked too (before they had no timeout at all). A connection that does not log in within 30 seconds is closed. When the instance stops, open connections are closed at once instead of after a 2 second wait
+
 ### 9.3.0 (2026-11-17)
 - (@GermanBluefox) Client mode reconnects after the broker refused the login (CONNACK error), e.g. while the broker is still starting (#703)
 - (@Schimi1983) Client mode: new setting "Do not subscribe" to only send ioBroker states to the broker; an empty pattern field still subscribes to all topics (#319)

@@ -317,9 +317,15 @@
             "label": "Server settings",
             "items": {
                 "publishOnSubscribe": {
-                    "type": "checkbox",
+                    "type": "select",
                     "hidden": "data.type !== 'server'",
-                    "label": "Publish states on subscribe:",
+                    "label": "On subscribe send:",
+                    "options": [
+                        { "value": "all", "label": "All known values" },
+                        { "value": "retained", "label": "Only retained values (MQTT standard)" },
+                        { "value": "none", "label": "Nothing" }
+                    ],
+                    "help": "publishOnSubscribe_help",
                     "xs": 12,
                     "sm": 12,
                     "md": 6,
@@ -363,6 +369,19 @@
                     "xl": 12,
                     "delimiter": ",",
                     "help": "ignoredTopics_help"
+                },
+                "noReplayTopics": {
+                    "newLine": true,
+                    "type": "chips",
+                    "hidden": "data.type !== 'server'",
+                    "label": "Do not replay topics:",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12,
+                    "delimiter": ",",
+                    "help": "noReplayTopics_help"
                 },
                 "binaryTopics": {
                     "newLine": true,

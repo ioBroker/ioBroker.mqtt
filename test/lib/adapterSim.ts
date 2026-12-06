@@ -1,8 +1,8 @@
 export interface AdapterConfig {
     prefix?: string;
     sendInterval?: number;
-    publishOnSubscribe?: boolean;
-    sendOnStartInterval?: boolean;
+    publishOnSubscribe?: boolean | 'all' | 'retained' | 'none';
+    sendOnStartInterval?: number | boolean;
     defaultQoS?: 0 | 1 | 2;
     extraSet?: boolean;
     debug?: boolean;
@@ -13,6 +13,7 @@ export interface AdapterConfig {
     certificates?: { cert: string; key: string } | null;
     // Additional fields consumed by the adapter-under-test (MQTTClient / MQTTServer)
     url?: string;
+    connectTimeout?: number;
     clientId?: string;
     retransmitInterval?: number;
     retransmitCount?: number;
@@ -28,6 +29,9 @@ export interface AdapterConfig {
     removeClientsAfterDays?: number;
     reconnectPeriod?: number;
     noSubscriptions?: boolean;
+    noRetain?: boolean;
+    patterns?: string;
+    persistent?: boolean;
 }
 
 export default class AdapterSimulator {

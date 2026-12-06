@@ -2466,6 +2466,176 @@ describe('MQTT server: ignored topics', function () {
     });
 });
 
+// "Do not replay topics": the stored value of a command topic (e.g. "restart") must not be handed
+// out again on subscribe or on connect, otherwise a device runs it on every reconnect (#709).
+// Messages published later still have to pass.
+describe('MQTT server: topics that are not replayed', function () {
+    const mqtt = require('mqtt');
+    this.timeout(20000);
+    const open: any[] = [];
+    let adapter: Adapter;
+    let server: any;
+    let suitePort: number;
+    let states: Record<string, any>;
+
+    function wait(ms: number): Promise<void> {
+        return new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
+
+    /**
+     * Starts a server that already knows a command and a normal value, the command first.
+     * The order matters for "publish own states on connect", which sends one state after the other.
+     *
+     * @param config The settings of this suite
+     */
+    async function start(config: Record<string, any>): Promise<void> {
+        suitePort = ++port;
+        states = {};
+        adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true, sendOnStartInterval: 200, ...config });
+        server = new Server(adapter, states);
+        await wait(300);
+        for (const name of ['restart', 'volume']) {
+            const id = `mqtt.0.noreplay.dev.${name}`;
+            states[id] = { val: 'stored', ack: true };
+            await adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: { name, type: 'string', read: true, write: true, role: 'variable' },
+                native: { topic: `noreplay/dev/${name}` },
+            });
+            await adapter.setForeignStateAsync(id, 'stored');
+        }
+    }
+
+    function stop(done: () => void): void {
+        for (const client of open.splice(0)) {
+            try {
+                client.end(true);
+            } catch {
+                /* ignore */
+            }
+        }
+        server.destroy(done);
+    }
+
+    /**
+     * Connects a real mqtt.js client (MQTT 3.1.1) and remembers it for the cleanup.
+     *
+     * @param clientId The client id
+     * @returns The connected client
+     */
+    function connect(clientId: string): Promise<any> {
+        return new Promise((resolve, reject) => {
+            const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+                protocolVersion: 4,
+                clientId,
+                clean: true,
+                reconnectPeriod: 0,
+                connectTimeout: 5000,
+            });
+            open.push(client);
+            const timer = setTimeout(() => reject(new Error(`${clientId} did not connect`)), 8000);
+            client.on('connect', () => {
+                clearTimeout(timer);
+                resolve(client);
+            });
+            client.on('error', (e: Error) => {
+                clearTimeout(timer);
+                reject(e);
+            });
+        });
+    }
+
+    /**
+     * Records the topics a client receives.
+     *
+     * @param client The receiving client
+     * @returns The (growing) list of received topics
+     */
+    function collect(client: any): string[] {
+        const seen: string[] = [];
+        client.on('message', (topic: string) => seen.push(topic));
+        return seen;
+    }
+
+    describe('on subscribe', () => {
+        before('MQTT server (no replay): Start server', () =>
+            start({ publishOnSubscribe: true, noReplayTopics: '*.restart' }),
+        );
+        after('MQTT server (no replay): Stop server', stop);
+
+        it('does not replay the stored value of an excluded topic, but of all others', async () => {
+            const client = await connect('noReplayExact');
+            const seen = collect(client);
+            await client.subscribeAsync(['noreplay/dev/restart', 'noreplay/dev/volume']);
+            await wait(900);
+
+            assert.ok(seen.includes('noreplay/dev/volume'), 'the other topic must still be replayed');
+            assert.ok(!seen.includes('noreplay/dev/restart'), 'the excluded topic must not be replayed');
+        });
+
+        it('applies to a wildcard subscription too', async () => {
+            const client = await connect('noReplayWildcard');
+            const seen = collect(client);
+            await client.subscribeAsync('noreplay/#');
+            await wait(900);
+
+            assert.ok(seen.includes('noreplay/dev/volume'), 'the other topic must still be replayed');
+            assert.ok(!seen.includes('noreplay/dev/restart'), 'the excluded topic must not be replayed');
+        });
+
+        it('still forwards a message that is published later', async () => {
+            const subscriber = await connect('noReplayLiveSub');
+            const seen = collect(subscriber);
+            await subscriber.subscribeAsync('noreplay/#');
+            await wait(700);
+            seen.length = 0;
+
+            const publisher = await connect('noReplayLivePub');
+            await publisher.publishAsync('noreplay/dev/restart', 'now');
+            await wait(900);
+
+            assert.ok(seen.includes('noreplay/dev/restart'), 'a live message must not be filtered');
+        });
+    });
+
+    describe('on connect', () => {
+        before('MQTT server (no replay, connect): Start server', () =>
+            start({ publishAllOnStart: true, noReplayTopics: 'noreplay.dev.restart' }),
+        );
+        after('MQTT server (no replay, connect): Stop server', stop);
+
+        it('skips the excluded topic and goes on with the next one', async () => {
+            const client = await connect('noReplayOnStart');
+            const seen = collect(client);
+            await client.subscribeAsync('noreplay/#');
+            await wait(1500);
+
+            assert.ok(
+                seen.includes('noreplay/dev/volume'),
+                'the state after the excluded one must still be sent (the chain must go on)',
+            );
+            assert.ok(!seen.includes('noreplay/dev/restart'), 'the excluded topic must not be sent on connect');
+        });
+    });
+
+    describe('with an empty list', () => {
+        before('MQTT server (no replay, empty): Start server', () =>
+            start({ publishOnSubscribe: true, publishAllOnStart: true, noReplayTopics: '' }),
+        );
+        after('MQTT server (no replay, empty): Stop server', stop);
+
+        it('replays everything like before', async () => {
+            const client = await connect('noReplayEmpty');
+            const seen = collect(client);
+            await client.subscribeAsync('noreplay/#');
+            await wait(1500);
+
+            assert.ok(seen.includes('noreplay/dev/restart'), 'nothing is excluded, the command is replayed');
+            assert.ok(seen.includes('noreplay/dev/volume'), 'nothing is excluded, the value is replayed');
+        });
+    });
+});
+
 // A client ID with characters that are not allowed in an object ID (here binary data and "*")
 // must still get a valid "info.clients" object instead of "Cannot update client objects: Invalid ID" (#493).
 describe('MQTT server: client objects for unusual client IDs', function () {
@@ -3325,5 +3495,766 @@ describe('MQTT server: type of changing topics', function () {
         await new Promise<void>(resolve => client.subscribe('types/subscribed', () => resolve()));
         await wait(300);
         assert.strictEqual(await typeAfter('types/subscribed', '5'), 'number');
+    });
+});
+
+// QoS 2 handshake and retransmission: after PUBREC only PUBREL is repeated, DUP only for a real
+// redelivery, duplicates and repeated PUBREL are confirmed again, and MQTT 5 clients get nothing
+// repeated while the connection stands (MQTT-4.3.3-1, MQTT-3.3.1-1, MQTT-4.3.3-2, MQTT-4.4.0-1)
+describe('MQTT server: QoS 2 handshake and retransmission', function () {
+    const net = require('node:net');
+    const Connection = require('../build/lib/MqttConnection').default;
+    let adapter: Adapter;
+    let server: any;
+    const states: Record<string, any> = {};
+    this.timeout(10000);
+    let suitePort: number;
+
+    type RawClient = {
+        connection: any;
+        next: (cmd: string, timeout?: number) => Promise<any>;
+        close: () => void;
+    };
+
+    const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+    /**
+     * Connects a client that acknowledges nothing by itself, so the test decides what goes back.
+     *
+     * @param clientId The client id
+     * @param clean Whether to start a clean session
+     * @param protocolVersion MQTT 3.1.1 (4) or MQTT 5 (5)
+     * @returns The connected client
+     */
+    function rawClient(clientId: string, clean = true, protocolVersion: 4 | 5 = 4): Promise<RawClient> {
+        return new Promise((resolve, reject) => {
+            const stream = net.createConnection(suitePort, '127.0.0.1');
+            const connection = new Connection(stream);
+            const received: any[] = [];
+            const waiting: { cmd: string; resolve: (packet: any) => void }[] = [];
+            for (const cmd of ['connack', 'suback', 'publish', 'puback', 'pubrec', 'pubrel', 'pubcomp']) {
+                connection.on(cmd, (packet: any) => {
+                    const pos = waiting.findIndex(w => w.cmd === packet.cmd);
+                    if (pos !== -1) {
+                        waiting.splice(pos, 1)[0].resolve(packet);
+                    } else {
+                        received.push(packet);
+                    }
+                });
+            }
+            const next = (cmd: string, timeout = 2000): Promise<any> =>
+                new Promise((resolveNext, rejectNext) => {
+                    const pos = received.findIndex(p => p.cmd === cmd);
+                    if (pos !== -1) {
+                        resolveNext(received.splice(pos, 1)[0]);
+                        return;
+                    }
+                    const entry = { cmd, resolve: resolveNext };
+                    waiting.push(entry);
+                    setTimeout(() => {
+                        const i = waiting.indexOf(entry);
+                        if (i !== -1) {
+                            waiting.splice(i, 1);
+                            rejectNext(new Error(`no ${cmd} received`));
+                        }
+                    }, timeout);
+                });
+            const close = (): void => {
+                try {
+                    stream.destroy();
+                } catch {
+                    /* ignore */
+                }
+            };
+            stream.on('error', reject);
+            stream.on('connect', () =>
+                connection.connect({
+                    clientId,
+                    protocolId: 'MQTT',
+                    protocolVersion,
+                    clean,
+                    keepalive: 0,
+                    properties: protocolVersion === 5 && !clean ? { sessionExpiryInterval: 300 } : undefined,
+                }),
+            );
+            next('connack').then(() => resolve({ connection, next, close }), reject);
+        });
+    }
+
+    async function subscribe(client: RawClient, topic: string, qos: 1 | 2): Promise<void> {
+        client.connection.subscribe({ messageId: 1, subscriptions: [{ topic, qos }] });
+        await client.next('suback');
+    }
+
+    async function sendState(topic: string, val: number): Promise<void> {
+        const id = `mqtt.0.${topic.replace(/\//g, '.')}`;
+        await adapter.setForeignObjectAsync(id, {
+            _id: id,
+            type: 'state',
+            common: { name: id, type: 'number', role: 'value', read: true, write: true },
+            native: { topic },
+        });
+        await adapter.setForeignStateAsync(id, val, true);
+        server.onStateChange(id, { val, ack: true });
+    }
+
+    /**
+     * Resolves true if no packet of this type arrives within the time.
+     *
+     * @param client The client
+     * @param cmd The packet type
+     * @param ms How long to wait
+     * @returns true if nothing arrived
+     */
+    async function nothing(client: RawClient, cmd: string, ms: number): Promise<boolean> {
+        try {
+            await client.next(cmd, ms);
+            return false;
+        } catch {
+            return true;
+        }
+    }
+
+    before('MQTT server (QoS 2 handshake): Start server', done => {
+        suitePort = ++port;
+        adapter = new Adapter({ port: suitePort, defaultQoS: 1, retransmitInterval: 200 });
+        server = new Server(adapter, states);
+        setTimeout(done, 300);
+    });
+
+    after('MQTT server (QoS 2 handshake): Stop server', done => {
+        server.destroy(done);
+    });
+
+    it('repeats the PUBREL and not the PUBLISH once the client sent PUBREC', async () => {
+        const client = await rawClient('relRepeat');
+        await subscribe(client, 'rel/#', 2);
+        await sendState('rel/a', 1);
+        const publish = await client.next('publish');
+        assert.strictEqual(publish.qos, 2);
+        client.connection.pubrec({ messageId: publish.messageId });
+        await client.next('pubrel');
+
+        // no PUBCOMP: the broker has to repeat the PUBREL, the PUBLISH is done
+        const again = await client.next('pubrel', 1500);
+        assert.strictEqual(again.messageId, publish.messageId);
+        assert.ok(await nothing(client, 'publish', 500), 'the PUBLISH must not be sent again after PUBREC');
+
+        client.connection.pubcomp({ messageId: publish.messageId });
+        await delay(100);
+        assert.strictEqual(server.clients.relRepeat._messages.length, 0);
+        client.close();
+    });
+
+    it('sends the PUBREL and not the PUBLISH after a reconnect', async () => {
+        let client = await rawClient('relReconnect', false);
+        await subscribe(client, 'relre/#', 2);
+        await sendState('relre/a', 1);
+        const publish = await client.next('publish');
+        client.connection.pubrec({ messageId: publish.messageId });
+        await client.next('pubrel');
+        client.close();
+        await delay(200);
+
+        client = await rawClient('relReconnect', false);
+        const pubrel = await client.next('pubrel', 3000);
+        assert.strictEqual(pubrel.messageId, publish.messageId);
+        assert.ok(await nothing(client, 'publish', 500), 'the PUBLISH must not be sent again after PUBREC');
+        client.connection.pubcomp({ messageId: publish.messageId });
+        await delay(100);
+        assert.strictEqual(server.clients.relReconnect._messages.length, 0);
+        client.close();
+    });
+
+    it('sets DUP for a redelivery but not for a message queued while the client was offline', async () => {
+        let client = await rawClient('dupFlag', false);
+        await subscribe(client, 'dup/#', 1);
+        await sendState('dup/a', 1);
+        const first = await client.next('publish');
+        assert.strictEqual(first.dup, false, 'the first delivery has no DUP');
+        client.close();
+        await delay(200);
+
+        await sendState('dup/b', 2); // the client is offline
+        await delay(100);
+
+        client = await rawClient('dupFlag', false);
+        const one = await client.next('publish', 3000);
+        const two = await client.next('publish', 3000);
+        const byTopic: Record<string, any> = { [one.topic]: one, [two.topic]: two };
+        assert.strictEqual(byTopic['dup/a'].dup, true, 'a message that was sent before is a redelivery');
+        assert.strictEqual(byTopic['dup/b'].dup, false, 'a message queued while offline goes out for the first time');
+        client.connection.puback({ messageId: one.messageId });
+        client.connection.puback({ messageId: two.messageId });
+        client.close();
+    });
+
+    it('answers a repeated QoS 2 PUBLISH with PUBREC again and processes it once', async () => {
+        const client = await rawClient('dupInbound');
+        client.connection.publish({ topic: 'twice/in', payload: '5', qos: 2, messageId: 77, retain: false });
+        await client.next('pubrec');
+        // our PUBREC got lost: the client sends the message again
+        client.connection.publish({ topic: 'twice/in', payload: '5', qos: 2, messageId: 77, retain: false, dup: true });
+        const again = await client.next('pubrec');
+        assert.strictEqual(again.messageId, 77);
+        client.connection.pubrel({ messageId: 77 });
+        await client.next('pubcomp');
+        await delay(100);
+        assert.strictEqual((await adapter.getForeignStateAsync('mqtt.0.twice.in'))?.val, 5);
+        assert.ok(!server.clients.dupInbound._messages.some((m: any) => m.cmd === 'pubrel'));
+        client.close();
+    });
+
+    it('confirms a PUBREL for an unknown identifier with PUBCOMP', async () => {
+        const client = await rawClient('unknownRel');
+        client.connection.pubrel({ messageId: 999 });
+        const pubcomp = await client.next('pubcomp');
+        assert.strictEqual(pubcomp.messageId, 999);
+        client.close();
+    });
+
+    it('processes two QoS 2 messages whose PUBREL come back to back', async () => {
+        const client = await rawClient('backToBack');
+        client.connection.publish({ topic: 'b2b/a', payload: '1', qos: 2, messageId: 11, retain: false });
+        client.connection.publish({ topic: 'b2b/b', payload: '2', qos: 2, messageId: 12, retain: false });
+        await client.next('pubrec');
+        await client.next('pubrec');
+        client.connection.pubrel({ messageId: 11 });
+        client.connection.pubrel({ messageId: 12 });
+        await client.next('pubcomp');
+        await client.next('pubcomp');
+        await delay(300);
+        assert.strictEqual((await adapter.getForeignStateAsync('mqtt.0.b2b.a'))?.val, 1);
+        assert.strictEqual((await adapter.getForeignStateAsync('mqtt.0.b2b.b'))?.val, 2);
+        assert.strictEqual(
+            server.clients.backToBack._messages.filter((m: any) => m.cmd === 'pubrel').length,
+            0,
+            'no inbound message may stay in the queue',
+        );
+        client.close();
+    });
+
+    it('MQTT 5: does not repeat a message while the connection stands, only after a reconnect', async () => {
+        let client = await rawClient('v5NoRepeat', false, 5);
+        await subscribe(client, 'v5r/#', 1);
+        await sendState('v5r/a', 1);
+        const first = await client.next('publish');
+        assert.ok(await nothing(client, 'publish', 800), 'MQTT 5 forbids a retransmission on the same connection');
+        client.close();
+        await delay(200);
+
+        client = await rawClient('v5NoRepeat', false, 5);
+        const again = await client.next('publish', 3000);
+        assert.strictEqual(again.messageId, first.messageId);
+        assert.strictEqual(again.dup, true);
+        client.connection.puback({ messageId: again.messageId });
+        await delay(100);
+        assert.strictEqual(server.clients.v5NoRepeat._messages.length, 0);
+        client.close();
+    });
+
+    it('MQTT 5: a PUBREC with an error code ends the exchange without PUBREL', async () => {
+        const client = await rawClient('v5Refused', true, 5);
+        await subscribe(client, 'v5x/#', 2);
+        await sendState('v5x/a', 1);
+        const publish = await client.next('publish');
+        client.connection.pubrec({ messageId: publish.messageId, reasonCode: 0x80 });
+        assert.ok(await nothing(client, 'pubrel', 500), 'no PUBREL after a refusing PUBREC');
+        assert.strictEqual(server.clients.v5Refused._messages.length, 0);
+        client.close();
+    });
+});
+
+// Keep alive and open connections: only incoming packets keep a connection alive (MQTT-3.1.2-24),
+// WebSocket connections are checked too, a connection without CONNECT is closed after the connect
+// timeout, and destroy() closes the open connections instead of waiting for them.
+describe('MQTT server: keep alive and open connections', function () {
+    const net = require('node:net');
+    const WebSocket = require('ws');
+    const Connection = require('../build/lib/MqttConnection').default;
+    let adapter: Adapter;
+    let server: any;
+    let suitePort: number;
+    this.timeout(10000);
+
+    const delay = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms));
+
+    /**
+     * Opens an MQTT connection that sends nothing by itself (no PINGREQ).
+     *
+     * @param clientId The client id
+     * @param keepalive Keep alive in seconds
+     * @param ws Connect over WebSocket instead of TCP
+     * @returns the connection and a promise that resolves when the broker closed it
+     */
+    function silentClient(
+        clientId: string,
+        keepalive: number,
+        ws = false,
+    ): Promise<{ connection: any; closed: Promise<void>; close: () => void }> {
+        return new Promise((resolve, reject) => {
+            let stream: any;
+            let socket: any;
+            if (ws) {
+                socket = new WebSocket(`ws://127.0.0.1:${suitePort + 1}`, 'mqtt');
+                stream = WebSocket.createWebSocketStream(socket);
+            } else {
+                stream = net.createConnection(suitePort, '127.0.0.1');
+            }
+            const connection = new Connection(stream);
+            // over WebSocket the broker closes the WebSocket itself
+            const closed = new Promise<void>(res => (ws ? socket : stream).on('close', () => res()));
+            stream.on('error', () => {
+                /* closed by the broker */
+            });
+            const start = (): void =>
+                connection.connect({ clientId, protocolId: 'MQTT', protocolVersion: 4, clean: true, keepalive });
+            if (ws) {
+                socket.on('open', start);
+            } else {
+                stream.on('connect', start);
+            }
+            connection.on('connack', () =>
+                resolve({
+                    connection,
+                    closed,
+                    close: () => {
+                        try {
+                            stream.destroy();
+                        } catch {
+                            /* ignore */
+                        }
+                    },
+                }),
+            );
+            setTimeout(() => reject(new Error('no connack')), 3000);
+        });
+    }
+
+    /** Resolves true if the promise settles within ms */
+    async function within(promise: Promise<void>, ms: number): Promise<boolean> {
+        return Promise.race([promise.then(() => true), delay(ms).then(() => false)]);
+    }
+
+    before('MQTT server (keep alive): Start server', done => {
+        suitePort = ++port;
+        port++; // WebSocket on the next port
+        adapter = new Adapter({ port: suitePort, webSocket: true, defaultQoS: 0, connectTimeout: 1 });
+        server = new Server(adapter, {});
+        setTimeout(done, 300);
+    });
+
+    after('MQTT server (keep alive): Stop server', done => {
+        server.destroy(done);
+    });
+
+    it('disconnects a client that only receives and never sends', async () => {
+        const client = await silentClient('onlyReceives', 1);
+        client.connection.subscribe({ messageId: 1, subscriptions: [{ topic: 'idle/#', qos: 0 }] });
+        await delay(100);
+        await adapter.setForeignObjectAsync('mqtt.0.idle.value', {
+            _id: 'mqtt.0.idle.value',
+            type: 'state',
+            common: { name: 'idle', type: 'number', role: 'value', read: true, write: true },
+            native: { topic: 'idle/value' },
+        });
+        // the broker keeps writing to the client; before, every write reset the socket timeout
+        let val = 0;
+        const timer = setInterval(() => server.onStateChange('mqtt.0.idle.value', { val: ++val, ack: true }), 200);
+        const closed = await within(client.closed, 4000);
+        clearInterval(timer);
+        client.close();
+        assert.ok(closed, 'a client that sends nothing for 1.5 x keep alive must be disconnected');
+        assert.strictEqual(server.clients.onlyReceives, undefined);
+    });
+
+    it('keeps a client that sends PINGREQ in time', async () => {
+        const client = await silentClient('pings', 1);
+        const timer = setInterval(() => client.connection.pingreq(), 500);
+        const closed = await within(client.closed, 3000);
+        clearInterval(timer);
+        client.close();
+        assert.ok(!closed, 'a client that pings must stay connected');
+    });
+
+    it('disconnects a silent WebSocket client too', async () => {
+        const client = await silentClient('silentWs', 1, true);
+        const closed = await within(client.closed, 4000);
+        client.close();
+        assert.ok(closed, 'WebSocket connections had no keep alive timeout at all');
+    });
+
+    it('closes a connection that sends no CONNECT within the connect timeout', async () => {
+        const socket = net.createConnection(suitePort, '127.0.0.1');
+        socket.on('error', () => {
+            /* closed by the broker */
+        });
+        const closed = new Promise<void>(resolve => socket.on('close', () => resolve()));
+        const result = await within(closed, 4000);
+        socket.destroy();
+        assert.ok(result, 'a socket without CONNECT stayed open');
+    });
+
+    it('destroy() closes the open connections and returns at once', async () => {
+        const otherPort = ++port;
+        const otherAdapter = new Adapter({ port: otherPort, defaultQoS: 0 });
+        const other = new Server(otherAdapter, {});
+        await delay(300);
+        const stream = net.createConnection(otherPort, '127.0.0.1');
+        stream.on('error', () => {
+            /* closed by the broker */
+        });
+        const connection = new Connection(stream);
+        await new Promise<void>(resolve => {
+            stream.on('connect', () =>
+                connection.connect({
+                    clientId: 'staysOpen',
+                    protocolId: 'MQTT',
+                    protocolVersion: 4,
+                    clean: true,
+                    keepalive: 60,
+                }),
+            );
+            connection.on('connack', () => resolve());
+        });
+        const start = Date.now();
+        await new Promise<void>(resolve => other.destroy(resolve));
+        const took = Date.now() - start;
+        stream.destroy();
+        assert.ok(took < 1500, `destroy() waited ${took} ms for the open connection`);
+    });
+});
+
+// What a client gets of the values the broker already has, on SUBSCRIBE and on connect (#314).
+// "all" sends every known value (the old checkbox on), "retained" only what was published with
+// RETAIN 1 (MQTT standard), "none" nothing. The value sent is always the current state.
+describe('MQTT server: values sent on subscribe and on connect', function () {
+    const mqtt = require('mqtt');
+    this.timeout(30000);
+    let suitePort: number;
+    let open: any[] = [];
+    let server: any = null;
+
+    function wait(ms: number): Promise<void> {
+        return new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
+
+    /**
+     * Starts a server with its own port, so every test gets fresh connections.
+     *
+     * @param config Settings of the instance
+     * @param adapter An adapter to reuse (keeps objects and files), otherwise a new one
+     * @returns The adapter and the states of the server
+     */
+    function start(config: Record<string, any>, adapter?: Adapter): { adapter: Adapter; states: Record<string, any> } {
+        suitePort = ++port;
+        const a = adapter || new Adapter({ port: suitePort, defaultQoS: 0, onchange: true, ...config });
+        a.config.port = suitePort;
+        const states: Record<string, any> = {};
+        server = new Server(a, states);
+        return { adapter: a, states };
+    }
+
+    function stop(): Promise<void> {
+        for (const client of open) {
+            try {
+                client.end(true);
+            } catch {
+                /* ignore */
+            }
+        }
+        open = [];
+        return new Promise<void>(resolve => {
+            if (!server) {
+                return resolve();
+            }
+            server.destroy(() => resolve());
+            server = null;
+        });
+    }
+
+    /**
+     * Connects a real mqtt.js client and remembers it for the cleanup.
+     *
+     * @param clientId The client id
+     * @param version The protocol level to announce
+     * @returns The connected client
+     */
+    function connect(clientId: string, version: 4 | 5 = 4): Promise<any> {
+        return new Promise((resolve, reject) => {
+            const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+                protocolId: 'MQTT',
+                protocolVersion: version,
+                clientId,
+                clean: true,
+                reconnectPeriod: 0,
+                connectTimeout: 5000,
+            });
+            open.push(client);
+            const timer = setTimeout(() => reject(new Error(`${clientId} did not connect`)), 8000);
+            client.on('connect', () => {
+                clearTimeout(timer);
+                resolve(client);
+            });
+            client.on('error', (e: Error) => {
+                clearTimeout(timer);
+                reject(e);
+            });
+        });
+    }
+
+    /**
+     * Records topic, payload and RETAIN flag of everything a client receives.
+     *
+     * @param client The receiving client
+     * @returns The (growing) list of received messages
+     */
+    function collect(client: any): { topic: string; payload: string; retain: boolean }[] {
+        const seen: { topic: string; payload: string; retain: boolean }[] = [];
+        client.on('message', (topic: string, payload: Buffer, packet: any) =>
+            seen.push({ topic, payload: payload.toString(), retain: !!packet.retain }),
+        );
+        return seen;
+    }
+
+    /** Publishes some values from a first client: one retained, one not */
+    async function publishValues(prefix: string): Promise<void> {
+        const publisher = await connect(`${prefix}Pub`);
+        await publisher.publishAsync(`${prefix}/ret`, 'r1', { retain: true });
+        await publisher.publishAsync(`${prefix}/plain`, 'p1', { retain: false });
+        await wait(300);
+    }
+
+    afterEach(() => stop());
+
+    it('"retained": only values published with RETAIN 1 are sent on subscribe', async () => {
+        start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        await publishValues('rmA');
+
+        const subscriber = await connect('rmASub');
+        const seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmA/#');
+        await wait(800);
+
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmA/ret'],
+            'the value published without RETAIN must not be replayed',
+        );
+        assert.strictEqual(seen[0].retain, true);
+    });
+
+    it('"retained": a later message without RETAIN keeps the topic retained, the current value is sent', async () => {
+        const { states } = start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        const publisher = await connect('rmBPub');
+        await publisher.publishAsync('rmB/t', 'first', { retain: true });
+        await wait(300);
+        await publisher.publishAsync('rmB/t', 'second', { retain: false });
+        await wait(300);
+        assert.strictEqual(states['mqtt.0.rmB.t'].val, 'second');
+
+        const subscriber = await connect('rmBSub');
+        const seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmB/t');
+        await wait(800);
+
+        assert.strictEqual(seen.length, 1);
+        assert.strictEqual(seen[0].payload, 'second', 'in ioBroker the state is the source of truth');
+    });
+
+    it('"retained": an empty retained message deletes the retained value', async () => {
+        start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        const publisher = await connect('rmCPub');
+        await publisher.publishAsync('rmC/t', 'v', { retain: true });
+        await wait(300);
+        await publisher.publishAsync('rmC/t', '', { retain: true });
+        await wait(300);
+
+        const subscriber = await connect('rmCSub');
+        const seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmC/#');
+        await wait(800);
+
+        assert.strictEqual(seen.length, 0, 'a deleted retained message must not be sent');
+    });
+
+    it('"retained": a value set in ioBroker counts as retained, unless "Publish without retain" is on', async () => {
+        const started = start({ publishOnSubscribe: 'retained' });
+        const adapter = started.adapter;
+        let states = started.states;
+        for (const id of ['javascript.0.rmD', 'mqtt.0.rmD.own']) {
+            await adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: { name: id, type: 'number', read: true, write: true, role: 'state' },
+                native: {},
+            });
+        }
+        await wait(200);
+        states['javascript.0.rmD'] = { val: 1, ack: false, from: 'system.adapter.javascript.0' };
+        server.onStateChange('javascript.0.rmD', states['javascript.0.rmD']);
+        states['mqtt.0.rmD.own'] = { val: 2, ack: false, from: 'system.adapter.javascript.0' };
+        server.onStateChange('mqtt.0.rmD.own', states['mqtt.0.rmD.own']);
+        await wait(100);
+
+        let subscriber = await connect('rmDSub');
+        let seen = collect(subscriber);
+        await subscriber.subscribeAsync('#');
+        await wait(800);
+        assert.deepStrictEqual(seen.map(m => m.topic).sort(), ['javascript/0/rmD', 'rmD/own']);
+
+        await stop();
+        adapter.config.noRetain = true;
+        ({ states } = start({}, adapter));
+        await wait(200);
+        states['javascript.0.rmD'] = { val: 1, ack: false, from: 'system.adapter.javascript.0' };
+        server.onStateChange('javascript.0.rmD', states['javascript.0.rmD']);
+        await wait(100);
+
+        subscriber = await connect('rmDSub2');
+        seen = collect(subscriber);
+        await subscriber.subscribeAsync('#');
+        await wait(800);
+        assert.strictEqual(seen.length, 0, 'a value published without RETAIN is not retained');
+    });
+
+    it('"all" (and the old checkbox value true): every known value is sent as before', async () => {
+        for (const setting of ['all', true]) {
+            start({ publishOnSubscribe: setting });
+            await wait(200);
+            await publishValues(`rmE${setting}`);
+
+            const subscriber = await connect(`rmE${setting}Sub`);
+            const seen = collect(subscriber);
+            await subscriber.subscribeAsync(`rmE${setting}/#`);
+            await wait(800);
+
+            assert.deepStrictEqual(seen.map(m => m.topic).sort(), [`rmE${setting}/plain`, `rmE${setting}/ret`]);
+            await stop();
+        }
+    });
+
+    it('"none" (and the old checkbox value false): nothing is sent on subscribe', async () => {
+        for (const setting of ['none', false]) {
+            start({ publishOnSubscribe: setting });
+            await wait(200);
+            await publishValues(`rmF${setting}`);
+
+            const subscriber = await connect(`rmF${setting}Sub`);
+            const seen = collect(subscriber);
+            await subscriber.subscribeAsync(`rmF${setting}/#`);
+            await wait(800);
+
+            assert.strictEqual(seen.length, 0);
+            await stop();
+        }
+    });
+
+    it('"Publish own states on connect" follows the same rule in mode "retained"', async () => {
+        const { states } = start({
+            publishOnSubscribe: 'retained',
+            publishAllOnStart: true,
+            sendOnStartInterval: 500,
+        });
+        await wait(200);
+        await publishValues('rmG');
+        assert.ok(states['mqtt.0.rmG.plain'], 'the value published without RETAIN is a known state');
+
+        // Retain Handling 2: nothing on subscribe, so only the values sent on connect arrive
+        const client = await connect('rmGOnStart', 5);
+        const seen = collect(client);
+        await client.subscribeAsync('rmG/#', { rh: 2 });
+        await wait(1200);
+
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmG/ret'],
+        );
+    });
+
+    it('MQTT 5 Retain Handling 1: the known value only for a new subscription', async () => {
+        start({ publishOnSubscribe: 'all' });
+        await wait(200);
+        await publishValues('rmH');
+
+        const client = await connect('rmHSub', 5);
+        const seen = collect(client);
+        await client.subscribeAsync({ 'rmH/ret': { qos: 0, rh: 1 }, 'rmH/#': { qos: 0, rh: 1 } });
+        await wait(800);
+        const first = seen.length;
+        assert.ok(first >= 2, 'a new subscription gets the known values');
+
+        seen.length = 0;
+        await client.subscribeAsync({ 'rmH/ret': { qos: 0, rh: 1 }, 'rmH/#': { qos: 0, rh: 1 } });
+        await wait(800);
+        assert.strictEqual(seen.length, 0, 'the same subscription again must not send the values again');
+
+        await client.subscribeAsync({ 'rmH/ret': { qos: 0, rh: 0 } });
+        await wait(800);
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmH/ret'],
+            'with Retain Handling 0 every SUBSCRIBE sends the value',
+        );
+    });
+
+    it('a second wildcard subscription does not send the values of the first one again', async () => {
+        start({ publishOnSubscribe: 'all' });
+        await wait(200);
+        const publisher = await connect('rmIPub');
+        await publisher.publishAsync('rmI/a/x', '1', { retain: true });
+        await publisher.publishAsync('rmI/b/x', '2', { retain: true });
+        await wait(300);
+
+        const client = await connect('rmISub');
+        const seen = collect(client);
+        await client.subscribeAsync('rmI/a/#');
+        await wait(800);
+        seen.length = 0;
+        await client.subscribeAsync('rmI/b/#');
+        await wait(800);
+
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmI/b/x'],
+        );
+    });
+
+    it('which topics are retained is kept over a restart, a broken file starts with an empty list', async () => {
+        const { adapter } = start({ publishOnSubscribe: 'retained' });
+        await wait(200);
+        await publishValues('rmJ');
+        await stop();
+        const stored = adapter.getStoredFile('mqtt.0', 'retained.json');
+        assert.ok(stored, 'the list must be written on unload');
+        assert.deepStrictEqual(JSON.parse(stored.toString()).retained, ['mqtt.0.rmJ.ret']);
+
+        // a restart knows the retained topic; the states come back from the States DB
+        let states: Record<string, any>;
+        ({ states } = start({}, adapter));
+        states['mqtt.0.rmJ.ret'] = { val: 'r1', ack: true };
+        states['mqtt.0.rmJ.plain'] = { val: 'p1', ack: true };
+        await wait(300);
+        let subscriber = await connect('rmJSub');
+        let seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmJ/#');
+        await wait(800);
+        assert.deepStrictEqual(
+            seen.map(m => m.topic),
+            ['rmJ/ret'],
+        );
+        await stop();
+
+        await adapter.writeFileAsync('mqtt.0', 'retained.json', '{broken');
+        ({ states } = start({}, adapter));
+        states['mqtt.0.rmJ.ret'] = { val: 'r1', ack: true };
+        await wait(300);
+        subscriber = await connect('rmJSub2');
+        seen = collect(subscriber);
+        await subscriber.subscribeAsync('rmJ/#');
+        await wait(800);
+        assert.strictEqual(seen.length, 0, 'without a readable list nothing of this instance is retained');
     });
 });

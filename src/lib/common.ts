@@ -655,3 +655,34 @@ export function publishDefaultFix(
         ? { publish: `${namespace}.*`, publishDefaultChecked: true }
         : { publishDefaultChecked: true };
 }
+
+/** What the server sends a client of the values it already has, on SUBSCRIBE and on connect (#314) */
+export type ReplayMode = 'all' | 'retained' | 'none';
+
+/**
+ * Reads the setting "On subscribe send". Up to 9.3.0 it was the checkbox "Publish states on
+ * subscribe", so `true` means `all` and `false` means `none`.
+ *
+ * @param setting the configured `publishOnSubscribe`
+ * @returns the mode to use
+ */
+export function replayMode(setting: unknown): ReplayMode {
+    if (setting === 'all' || setting === 'retained' || setting === 'none') {
+        return setting;
+    }
+    return setting === true || setting === 'true' ? 'all' : 'none';
+}
+
+/**
+ * The old checkbox value of `publishOnSubscribe` is written once as the new select value, so the
+ * settings page shows it and the instance keeps behaving as before (#314).
+ *
+ * @param setting the configured `publishOnSubscribe`
+ * @returns the native setting to write (the instance restarts then), or null if there is nothing to do
+ */
+export function publishOnSubscribeFix(setting: unknown): { publishOnSubscribe: ReplayMode } | null {
+    if (typeof setting === 'boolean' || setting === 'true' || setting === 'false') {
+        return { publishOnSubscribe: replayMode(setting) };
+    }
+    return null;
+}

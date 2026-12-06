@@ -3,7 +3,7 @@ import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
 import { checkPublicIP } from './lib/securityChecker';
-import { publishDefaultFix } from './lib/common';
+import { publishDefaultFix, publishOnSubscribeFix } from './lib/common';
 
 class MQTT extends Adapter {
     declare config: MqttAdapterConfig;
@@ -125,10 +125,27 @@ class MQTT extends Adapter {
             Object.assign(fixedSettings, publishFix);
         }
 
+        // "Publish states on subscribe" was a checkbox up to 9.3.0 and is a select now (#314)
+        const replayFix = publishOnSubscribeFix(this.config.publishOnSubscribe);
+        if (replayFix) {
+            this.log.info(
+                `Setting "publishOnSubscribe" changed from "${String(this.config.publishOnSubscribe)}" to "${replayFix.publishOnSubscribe}". Restarting...`,
+            );
+            Object.assign(fixedSettings, replayFix);
+        }
+
         if (Object.keys(fixedSettings).length) {
             await this.extendForeignObjectAsync(`system.adapter.${this.namespace}`, { native: fixedSettings });
             return; // Adapter will be restarted soon, no need to initialize now
         }
+
+        // Files of this instance (binary topics, the list of retained topics) can only be stored
+        // below an object of type "meta" with the name of the instance
+        await this.setForeignObjectNotExistsAsync(this.namespace, {
+            type: 'meta',
+            common: { name: 'Files of this instance', type: 'meta.user' },
+            native: {},
+        });
 
         // Objects deleted by the user: the topics have to create them again (see onObjectChange)
         await this.subscribeObjectsAsync('*');

@@ -43,7 +43,11 @@ export interface MqttAdapterConfig {
     sendStateObject: boolean;
     webSocket: boolean;
     maxTopicLength: number;
-    publishOnSubscribe: boolean;
+    /**
+     * What a client gets on SUBSCRIBE (server mode, #314): `all` known values, only `retained` ones
+     * (MQTT standard) or `none`. Up to 9.3.0 a checkbox: `true` = `all`, `false` = `none`.
+     */
+    publishOnSubscribe: 'all' | 'retained' | 'none' | boolean;
     extraSet: boolean;
     sendOnStartInterval: number;
     sendInterval: number;
@@ -63,6 +67,8 @@ export interface MqttAdapterConfig {
     noRetain: boolean;
     doNotCheckPublicIP: boolean;
     ignoredTopics: string;
+    /** Topics whose stored value is not replayed on subscribe or on connect (server mode, #709) */
+    noReplayTopics: string;
     binaryTopics: string;
     doNotCreateClientObjects: boolean;
     /** Days without connection after which a client object is removed, 0 = never (#518) */
