@@ -971,4 +971,48 @@ describe('MQTT client: messages to a new topic', function () {
         await new Promise(resolve => broker.destroy(resolve));
         assert.deepStrictEqual(written, ['a', 'b', 'c', 'd'], 'before, only "a" was written');
     });
+
+    it('a topic whose object could not be created is tried again with the next message', async () => {
+        const brokerPort = ++port;
+        const brokerAdapter = new Adapter({ port: brokerPort, defaultQoS: 0, onchange: true });
+        const broker = new Server(brokerAdapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientObjFail',
+            patterns: 'cfail/#',
+            onchange: true,
+        });
+        // the first attempt to write the object fails
+        let failures = 1;
+        const setObject = adapter.setForeignObject.bind(adapter);
+        adapter.setForeignObject = ((id: string, obj: any, cb?: any) => {
+            if (id === 'mqtt.0.cfail.new' && failures > 0) {
+                failures--;
+                throw new Error('object DB not reachable');
+            }
+            return setObject(id, obj, cb);
+        }) as typeof adapter.setForeignObject;
+        const client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        const publisher = mqtt.connect(`mqtt://127.0.0.1:${brokerPort}`, {
+            clientId: 'clientObjFailPub',
+            reconnectPeriod: 0,
+        });
+        await new Promise(resolve => publisher.on('connect', resolve));
+        publisher.publish('cfail/new', 'a', { qos: 0 });
+        publisher.publish('cfail/new', 'b', { qos: 0 });
+        await new Promise(resolve => setTimeout(resolve, 500));
+        publisher.publish('cfail/new', 'c', { qos: 0 });
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        const state = await adapter.getForeignStateAsync('mqtt.0.cfail.new');
+        publisher.end(true);
+        client.destroy();
+        await new Promise(resolve => broker.destroy(resolve));
+        assert.strictEqual(state?.val, 'c', 'before, the topic stayed blocked until the instance restarted');
+    });
 });
