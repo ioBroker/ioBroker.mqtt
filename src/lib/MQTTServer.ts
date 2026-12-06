@@ -250,7 +250,6 @@ export default class MQTTServer {
     private persistentSessions: {
         [clientId: string]: PersistentSession;
     } = {};
-    private resending = false;
     private resendTimer: ioBroker.Interval | undefined | null = null;
     /** Checks once per second all connections for the keep alive and for a missing CONNECT */
     private idleTimer: ioBroker.Interval | undefined | null = null;
@@ -3024,9 +3023,9 @@ export default class MQTTServer {
                             client._subsID = this.persistentSessions[client.id]._subsID;
                             client._subs = this.persistentSessions[client.id]._subs;
                             if (this.persistentSessions[client.id]._messages.length) {
-                                // Reset retry counters immediately so that checkResends() does not
-                                // see stale counts and disconnect the freshly reconnected client
-                                // during the 100 ms window before resendMessages2Client() runs.
+                                // Restart the clock of the queued messages, so that checkResends()
+                                // does not take them as unacknowledged for too long and close the
+                                // freshly reconnected client before resendMessages2Client() runs.
                                 const now = Date.now();
                                 for (const msg of this.persistentSessions[client.id]._messages) {
                                     msg.count = 0;
@@ -3782,80 +3781,47 @@ export default class MQTTServer {
         }
     }
 
+    /**
+     * Runs every `retransmitInterval`: drops expired messages and closes connections without keep
+     * alive whose messages stay unacknowledged; then deletes old sessions.
+     *
+     * A message is not sent again while the connection stands, to no client. MQTT 5 forbids it
+     * (MQTT-4.4.0-1 in 5.0). MQTT 3.1.1 allows it, but over TCP a lost packet means a lost
+     * connection anyway: the resend mostly hit clients that were just slow, which then answered
+     * twice. As mosquitto does since 1.6, an unacknowledged message is sent again only after a
+     * reconnect with a kept session, see resendMessages2Client() (#715).
+     *
+     * A client with keep alive 0 switched off the only way to notice a dead connection. If a message
+     * to it stays unacknowledged for `retransmitInterval` × `retransmitCount`, its connection is
+     * closed; a persistent session keeps the message and sends it after the reconnect.
+     */
     private checkResends(): void {
         const now = Date.now();
-        this.resending = true;
-        for (const clientId in this.clients) {
-            if (Object.prototype.hasOwnProperty.call(this.clients, clientId) && this.clients[clientId]?._messages) {
-                for (let m = this.clients[clientId]._messages.length - 1; m >= 0; m--) {
-                    const message = this.clients[clientId]._messages[m];
+        const timeout = this.config.retransmitInterval * this.config.retransmitCount;
+        for (const clientId of Object.keys(this.clients)) {
+            const client = this.clients[clientId];
+            if (!client?._messages) {
+                continue;
+            }
+            for (let m = client._messages.length - 1; m >= 0; m--) {
+                const message = client._messages[m];
 
-                    if (message.expiresAt && message.expiresAt <= now) {
-                        this.adapter.log.debug(
-                            `Client [${clientId}] Message ${message.messageId} for "${message.topic}" expired, dropping it`,
-                        );
-                        this.clients[clientId]._messages.splice(m, 1);
-                        continue;
-                    }
+                if (message.expiresAt && message.expiresAt <= now) {
+                    this.adapter.log.debug(
+                        `Client [${clientId}] Message ${message.messageId} for "${message.topic}" expired, dropping it`,
+                    );
+                    client._messages.splice(m, 1);
+                    continue;
+                }
 
-                    // MQTT 5 forbids sending a message again while the connection stands; it is only
-                    // repeated after a reconnect with a kept session (MQTT-4.4.0-1 in 5.0). MQTT 3.1.1
-                    // allows it, so it is kept there.
-                    if (this.clients[clientId].protocolVersion === 5) {
-                        continue;
-                    }
-
-                    if (now - message.ts! >= this.config.retransmitInterval) {
-                        if (message.count! > this.config.retransmitCount) {
-                            if (this.clients[clientId]._keepalive === 0) {
-                                // keepalive=0 means the client disabled the keepalive mechanism,
-                                // so the broker has no other way to detect a dead connection.
-                                // Disconnect now to preserve the QoS guarantee: clientClose()
-                                // keeps the persistent session intact so all queued messages
-                                // are resent on the next reconnection.
-                                this.adapter.log.warn(
-                                    `Client [${clientId}] Message ${message.messageId} not acknowledged after ${message.count} retries - disconnecting client (keepalive=0)`,
-                                );
-                                this.clientClose(this.clients[clientId], 'unresponsive - too many retransmissions');
-                                break; // _messages of this client are no longer valid after close
-                            }
-                            // keepalive > 0: the stream timeout (1.5 × keepalive) will close the
-                            // connection if the client is truly dead, as required by MQTT §3.1.2.10.
-                            // Keep retransmitting until that happens.
-                            this.adapter.log.debug(
-                                `Client [${clientId}] Message ${message.messageId} not acknowledged after ${message.count} retries - waiting for keepalive timeout (keepalive=${this.clients[clientId]._keepalive}s)`,
-                            );
-                        }
-
-                        // resend this message
-                        message.count!++;
-                        message.ts = now;
-                        try {
-                            this.adapter.log.debug(
-                                `Client [${clientId}] Resend for ${message.cmd} message topic: ${message.topic}, payload: ${message.payload}`,
-                            );
-                            if (message.cmd === 'publish' && message.released) {
-                                // after PUBREC only the PUBREL is repeated (MQTT-4.3.3-1)
-                                this.clients[clientId].pubrel({ messageId: message.messageId });
-                            } else if (message.cmd === 'publish') {
-                                message.dup = true;
-                                this.clients[clientId].publish(message);
-                            } else if (message.cmd === 'pubrel') {
-                                this.clients[clientId].pubrec({
-                                    messageId: message.messageId,
-                                });
-                            }
-                        } catch (e) {
-                            this.adapter.log.warn(`Client [${clientId}] Cannot publish message: ${e as Error}`);
-                        }
-
-                        if (this.config.sendInterval) {
-                            this.adapter.setTimeout(() => this.checkResends(), this.config.sendInterval);
-                        } else {
-                            setImmediate(() => this.checkResends());
-                        }
-                        return;
-                    }
+                // only the messages of the broker: an inbound QoS 2 message waiting for its PUBREL
+                // is up to the client
+                if (client._keepalive === 0 && message.cmd === 'publish' && now - message.ts! >= timeout) {
+                    this.adapter.log.warn(
+                        `Client [${clientId}] Message ${message.messageId} not acknowledged within ${Math.round(timeout / 1000)} seconds - disconnecting client (keepalive=0)`,
+                    );
+                    this.clientClose(client, 'unresponsive - message not acknowledged');
+                    break; // _messages of this client are no longer valid after close
                 }
             }
         }
@@ -3871,8 +3837,6 @@ export default class MQTTServer {
                 }
             });
         }
-
-        this.resending = false;
     }
 
     private init(): void {
@@ -3956,10 +3920,7 @@ export default class MQTTServer {
         }
 
         this.idleTimer = this.adapter.setInterval(() => this.checkIdle(), 1000);
-        this.resendTimer = this.adapter.setInterval(
-            () => !this.resending && this.checkResends(),
-            this.config.retransmitInterval || 2000,
-        );
+        this.resendTimer = this.adapter.setInterval(() => this.checkResends(), this.config.retransmitInterval || 2000);
 
         // remove the objects of clients that did not connect for a while: now and once a day
         if (!this.config.doNotCreateClientObjects && this.config.removeClientsAfterDays > 0) {
