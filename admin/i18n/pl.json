@@ -100,7 +100,7 @@
     "noReplayTopics_help": "Przechowywana wartość tych tematów nie jest wysyłana do klienta, który subskrybuje lub łączy się, ani w przypadku opcji „Przy subskrypcji wysyłaj”, ani „Publikuj własne stany przy połączeniu”. Wiadomości opublikowane później są nadal przekazywane. Używaj go do poleceń (np. „urządzenie/uruchom ponownie”), które nie mogą być uruchamiane ponownie przy każdym połączeniu. Podzielone przecinkami, jako identyfikator („evcc.loadpoints.*.planSoc”) lub filtr MQTT („homeassistant/#”). „*” i „#” pasują do czegokolwiek, „+” dokładnie o jeden poziom. Wpis bez symbolu wieloznacznego obejmuje również wszystko poniżej",
     "Binary topics (stored as files):": "Tematy binarne (zapisywane jako pliki):",
     "Payloads of these topics are stored as files in the file storage instead of states. The state holds the file URL. Wildcards allowed (divided by comma, e.g. 'valetudo/+/map,zigbee.*.image')": "Dane tych tematów są zapisywane jako pliki w magazynie plików zamiast w stanach. Stan zawiera adres URL pliku. Dozwolone symbole wieloznaczne (oddzielone przecinkiem, np. 'valetudo/+/map,zigbee.*.image')",
-    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)": "Te stany zostaną opublikowane. Oddzielone przecinkiem, np. 'mqtt.X.*,javascript.*' (X = numer tej instancji)",
+    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance). An entry with '!' in front is not published, e.g. '!javascript.0.private.*'": "Te stany zostaną opublikowane. Oddzielone przecinkiem, np. 'mqtt.X.*,javascript.*' (X = numer tej instancji). Wpis poprzedzony '!' nie jest publikowany, np. '!javascript.0.private.*'",
     "Credentials:": "Dane logowania",
     "credentials_help": "Jeśli wybrano, nazwa użytkownika i hasło są pobierane z centralnego magazynu danych logowania (Ustawienia → Dane logowania) zamiast z pól poniżej",
     "Remove client objects after": "Usuń obiekty klientów po",
@@ -108,5 +108,8 @@
     "Keep alive (seconds)": "Keep alive (sekundy)",
     "How often the connection to the broker is checked. A lost connection is noticed after about 1.5 times this time.": "Jak często sprawdzane jest połączenie z brokerem. Utracone połączenie zostanie wykryte po około 1,5-krotności tego czasu.",
     "Do not subscribe": "Nie subskrybuj",
-    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Tylko wysyłaj stany ioBroker do brokera i niczego nie odbieraj. Puste pole wzorców subskrybuje wszystkie tematy."
+    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Tylko wysyłaj stany ioBroker do brokera i niczego nie odbieraj. Puste pole wzorców subskrybuje wszystkie tematy.",
+    "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Tryb klienta: certyfikat tego klienta i jego klucz prywatny, potrzebne tylko wtedy, gdy broker wymaga certyfikatu klienta (np. mosquitto z \"require_certificate true\"). Certyfikat łańcuchowy jest wysyłany razem z nim. W przeciwnym razie pozostaw puste.",
+    "Send all states again every (s):": "Wysyłaj ponownie wszystkie stany co (s)",
+    "republishInterval_help": "Wysyła ponownie wszystkie stany z maski publikacji w tym odstępie (w sekundach), nawet jeśli się nie zmieniły (tryb serwera: każdemu klientowi wartości jego subskrypcji, jak przy połączeniu; \"Do not replay topics\" nie są wysyłane). 0 = wyłączone"
 }

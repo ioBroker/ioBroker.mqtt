@@ -100,7 +100,7 @@
     "noReplayTopics_help": "Збережене значення цих тем не надсилається клієнту, який підписується або підключається, ані через «Під час підписки надсилати», ані через «Публікуйте власні стани на підключенні». Повідомлення, опубліковані пізніше, все ще пересилаються. Використовуйте його для команд (наприклад, «пристрій/перезапуск»), які не повинні запускатися знову під час кожного підключення. Розділені комою, як ідентифікатор ('evcc.loadpoints.*.planSoc') або фільтр MQTT ('homeassistant/#'). '*' і '#' відповідають будь-чому, '+' рівно одному рівню. Запис без символу підстановки також охоплює все, що знаходиться під ним",
     "Binary topics (stored as files):": "Двійкові топіки (зберігаються як файли):",
     "Payloads of these topics are stored as files in the file storage instead of states. The state holds the file URL. Wildcards allowed (divided by comma, e.g. 'valetudo/+/map,zigbee.*.image')": "Дані цих топіків зберігаються як файли у файловому сховищі замість станів. Стан містить URL файлу. Дозволені символи підстановки (через кому, наприклад 'valetudo/+/map,zigbee.*.image')",
-    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)": "Ці стани будуть опубліковані. Через кому, наприклад 'mqtt.X.*,javascript.*' (X = номер цього екземпляра)",
+    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance). An entry with '!' in front is not published, e.g. '!javascript.0.private.*'": "Ці стани будуть опубліковані. Через кому, наприклад 'mqtt.X.*,javascript.*' (X = номер цього екземпляра). Запис із '!' на початку не публікується, наприклад '!javascript.0.private.*'",
     "Credentials:": "Облікові дані",
     "credentials_help": "Якщо вибрано, ім'я користувача та пароль беруться з центрального сховища облікових даних (Налаштування → Облікові дані), а не з полів нижче",
     "Remove client objects after": "Видаляти об'єкти клієнтів через",
@@ -108,5 +108,8 @@
     "Keep alive (seconds)": "Keep alive (секунди)",
     "How often the connection to the broker is checked. A lost connection is noticed after about 1.5 times this time.": "Як часто перевіряється з'єднання з брокером. Втрачене з'єднання виявляється приблизно через 1,5 цього часу.",
     "Do not subscribe": "Не підписуватися",
-    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Лише надсилати стани ioBroker брокеру й нічого не отримувати. Порожнє поле шаблонів підписується на всі топіки."
+    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Лише надсилати стани ioBroker брокеру й нічого не отримувати. Порожнє поле шаблонів підписується на всі топіки.",
+    "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Режим клієнта: сертифікат цього клієнта та його закритий ключ потрібні, лише якщо брокер вимагає клієнтський сертифікат (наприклад, mosquitto з \"require_certificate true\"). Ланцюжок сертифікатів надсилається разом із ним. В інших випадках залиште поля порожніми.",
+    "Send all states again every (s):": "Повторно надсилати всі стани кожні (с)",
+    "republishInterval_help": "Повторно надсилає всі стани з маски публікації з цим інтервалом у секундах, навіть якщо вони не змінилися (режим сервера: кожному клієнту значення його підписок, як під час підключення; \"Do not replay topics\" не надсилаються). 0 = вимкнено"
 }

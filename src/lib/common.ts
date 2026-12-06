@@ -698,3 +698,62 @@ export function publishOnSubscribeFix(setting: unknown): { publishOnSubscribe: R
     }
     return null;
 }
+
+/**
+ * The certificate a client presents to a broker that asks for one (#202): the certificate and its
+ * private key from the certificates of ioBroker. A chained certificate (the intermediate
+ * certificates) is sent along with it, so the broker can build the chain; it does not change which
+ * brokers this client trusts.
+ *
+ * @param certificates the certificates js-controller loaded for the instance
+ * @returns the `cert` and `key` options of the TLS connection, or undefined without certificate
+ */
+export function clientCertificateOptions(
+    certificates: ioBroker.Certificates | null | undefined,
+): { cert: string; key: string } | undefined {
+    if (!certificates?.cert || !certificates.key) {
+        return undefined;
+    }
+    // js-controller hands the chained certificates out as a list, although the type says string
+    const chain = certificates.ca as string | string[] | undefined;
+    const chained = (Array.isArray(chain) ? chain : chain ? [chain] : []).map(c => c.trim()).filter(Boolean);
+    return {
+        cert: [certificates.cert.trim(), ...chained].join('\n'),
+        key: certificates.key,
+    };
+}
+
+/**
+ * Splits the "publish" mask into the patterns to subscribe and the exclusions (#157).
+ *
+ * Entries are separated by comma. An entry with "!" in front excludes the states it matches from
+ * publishing, e.g. `javascript.0.*, !javascript.0.private.*`. Like "Ignored topics", an exclusion
+ * without wildcard also covers everything below it (`!javascript.0.private`). MQTT notation
+ * (`mqtt/0/#`) is taken as ioBroker notation (`mqtt.0.*`).
+ *
+ * @param mask the configured "publish" mask
+ * @returns the patterns to subscribe (with the entry as written) and the exclusions
+ */
+export function parsePublishMask(mask: string | undefined): {
+    patterns: { pattern: string; original: string }[];
+    exclusions: RegExp[];
+} {
+    const patterns: { pattern: string; original: string }[] = [];
+    const exclusions: RegExp[] = [];
+    for (const entry of (mask || '').split(',')) {
+        const exclude = entry.trim().startsWith('!');
+        const original = entry.trim().replace(/^!\s*/, '');
+        if (!original) {
+            continue;
+        }
+        // an ioBroker ID never contains "/", so "mqtt/0/#" has to become "mqtt.0.*" to match anything
+        const pattern = original.includes('#') ? original.replace(/\//g, '.').replace(/#/g, '*') : original;
+        if (exclude) {
+            const regex = idPattern2RegEx(pattern);
+            exclusions.push(new RegExp(/[*+]/.test(pattern) ? regex : `${regex.slice(0, -1)}(\\..*)?$`));
+        } else {
+            patterns.push({ pattern, original });
+        }
+    }
+    return { patterns, exclusions };
+}

@@ -100,7 +100,7 @@
     "noReplayTopics_help": "这些主题的存储值不会发送到订阅或连接的客户端，无论是“订阅时发送”还是“连接时发布自己的状态”。稍后发布的消息仍会转发。将其用于命令（例如“设备/重新启动”），该命令不得在每次连接时再次运行。用逗号分隔，如 ID ('evcc.loadpoints.*.planSoc') 或 MQTT 过滤器 ('homeassistant/#')。 '*' 和 '#' 匹配任何内容，'+' 恰好匹配一级。不带通配符的条目也涵盖其下面的所有内容",
     "Binary topics (stored as files):": "二进制主题（存储为文件）：",
     "Payloads of these topics are stored as files in the file storage instead of states. The state holds the file URL. Wildcards allowed (divided by comma, e.g. 'valetudo/+/map,zigbee.*.image')": "这些主题的负载将作为文件存储在文件存储中，而不是状态中。状态中保存文件的 URL。允许使用通配符（以逗号分隔，例如 'valetudo/+/map,zigbee.*.image'）",
-    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)": "这些状态将被发布。以逗号分隔，例如 'mqtt.X.*,javascript.*'（X = 此实例的编号）",
+    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance). An entry with '!' in front is not published, e.g. '!javascript.0.private.*'": "这些状态将被发布。以逗号分隔，例如 'mqtt.X.*,javascript.*'（X = 此实例的编号）。以 '!' 开头的条目不会被发布，例如 '!javascript.0.private.*'。",
     "Credentials:": "凭据",
     "credentials_help": "如果已选择，则用户名和密码取自中央凭据存储（设置 → 凭据），而不是下面的字段",
     "Remove client objects after": "在以下时间后删除客户端对象",
@@ -108,5 +108,8 @@
     "Keep alive (seconds)": "保活时间（秒）",
     "How often the connection to the broker is checked. A lost connection is noticed after about 1.5 times this time.": "检查与代理连接的频率。连接丢失后大约在此时间的 1.5 倍后被发现。",
     "Do not subscribe": "不订阅",
-    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "仅向代理发送 ioBroker 状态，不接收任何内容。模式字段为空时订阅所有主题。"
+    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "仅向代理发送 ioBroker 状态，不接收任何内容。模式字段为空时订阅所有主题。",
+    "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "客户端模式：此客户端的证书及其私钥，仅在代理要求客户端证书时需要（例如 mosquitto 设置了 \"require_certificate true\"）。链式证书会一并发送。否则请留空。",
+    "Send all states again every (s):": "每隔 (秒) 重新发送所有状态",
+    "republishInterval_help": "按此间隔（秒）重新发送发布掩码中的所有状态，即使它们没有变化（服务器模式：向每个客户端发送其订阅的值，与连接时相同；\"Do not replay topics\" 不会发送）。0 = 关闭"
 }

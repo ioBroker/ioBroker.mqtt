@@ -137,10 +137,21 @@
                     "xl": 4,
                     "hidden": "data.type !== 'server' || !!data.pass"
                 },
+                "clientCertificateInfo": {
+                    "newLine": true,
+                    "type": "staticText",
+                    "hidden": "data.type !== 'client' || !data.ssl",
+                    "text": "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12
+                },
                 "certPublic": {
                     "newLine": true,
                     "type": "certificate",
-                    "hidden": "data.type !== 'server' || !data.ssl",
+                    "hidden": "!data.ssl",
                     "label": "Public certificate:",
                     "xs": 12,
                     "sm": 12,
@@ -151,7 +162,7 @@
                 },
                 "certPrivate": {
                     "type": "certificate",
-                    "hidden": "data.type !== 'server' || !data.ssl",
+                    "hidden": "!data.ssl",
                     "label": "Private certificate:",
                     "xs": 12,
                     "sm": 12,
@@ -162,7 +173,7 @@
                 },
                 "certChained": {
                     "type": "certificate",
-                    "hidden": "data.type !== 'server' || !data.ssl",
+                    "hidden": "!data.ssl",
                     "label": "Chained certificate:",
                     "xs": 12,
                     "sm": 12,
@@ -218,7 +229,7 @@
                     "label": "Test connection",
                     "command": "test",
                     "variant": "contained",
-                    "jsonData": "{\"user\": \"${data.user}\", \"pass\": \"${data.pass}\", \"credentialId\": \"${data.credentialId || ''}\", \"url\": \"${data.url}\", \"port\": ${data.port}, \"ssl\": ${data.ssl}}",
+                    "jsonData": "{\"user\": \"${data.user}\", \"pass\": \"${data.pass}\", \"credentialId\": \"${data.credentialId || ''}\", \"url\": \"${data.url}\", \"port\": ${data.port}, \"ssl\": ${data.ssl}, \"rejectUnauthorized\": ${data.rejectUnauthorized !== false}, \"selfSigned\": ${!!data.selfSigned}, \"rootCertificatePath\": ${JSON.stringify(data.rootCertificatePath || '')}, \"certPublic\": ${JSON.stringify(data.certPublic || '')}, \"certPrivate\": ${JSON.stringify(data.certPrivate || '')}, \"certChained\": ${JSON.stringify(data.certChained || '')}}",
                     "xs": 12,
                     "sm": 12,
                     "md": 6,
@@ -444,7 +455,7 @@
                     "lg": 12,
                     "xl": 12,
                     "delimiter": ",",
-                    "help": "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)"
+                    "help": "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance). An entry with '!' in front is not published, e.g. '!javascript.0.private.*'"
                 },
                 "onchange": {
                     "newLine": true,
@@ -464,6 +475,17 @@
                     "md": 6,
                     "lg": 3,
                     "xl": 3
+                },
+                "republishInterval": {
+                    "type": "number",
+                    "label": "Send all states again every (s):",
+                    "min": 0,
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 6,
+                    "lg": 3,
+                    "xl": 3,
+                    "help": "republishInterval_help"
                 },
                 "debug": {
                     "type": "checkbox",

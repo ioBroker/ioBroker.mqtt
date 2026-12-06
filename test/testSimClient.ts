@@ -722,6 +722,210 @@ describe('MQTT client: subscription QoS, publish on start, MQTT 5 session', func
     });
 });
 
+// A broker that requires a client certificate (mosquitto "require_certificate true"): the client
+// presents the certificate selected in the instance settings, and without one the broker refuses it
+// and the log says which setting helps (#202)
+describe('MQTT client: client certificate (#202)', function () {
+    const tls = require('node:tls');
+    const { execFileSync } = require('node:child_process');
+    const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+    const { join } = require('node:path');
+    const { tmpdir } = require('node:os');
+    const Connection = require('../build/lib/MqttConnection').default;
+    this.timeout(15000);
+
+    let certDir = '';
+    let broker: any;
+    let brokerPort: number;
+    let clientCert = '';
+    let clientKey = '';
+    const peers: string[] = [];
+    let client: any;
+
+    /**
+     * Creates a self-signed certificate with openssl.
+     *
+     * @param name file name and common name
+     * @returns certificate and key in PEM
+     */
+    function selfSigned(name: string): { cert: string; key: string } {
+        execFileSync(
+            'openssl',
+            [
+                'req',
+                '-x509',
+                '-newkey',
+                'ec',
+                '-pkeyopt',
+                'ec_paramgen_curve:prime256v1',
+                '-nodes',
+                '-days',
+                '1',
+                '-subj',
+                `/CN=${name}`,
+                '-keyout',
+                join(certDir, `${name}.key`),
+                '-out',
+                join(certDir, `${name}.pem`),
+            ],
+            { stdio: 'ignore' },
+        );
+        return {
+            cert: readFileSync(join(certDir, `${name}.pem`), 'utf8'),
+            key: readFileSync(join(certDir, `${name}.key`), 'utf8'),
+        };
+    }
+
+    before(function (done) {
+        let server: { cert: string; key: string };
+        try {
+            certDir = mkdtempSync(join(tmpdir(), 'mqtt-client-cert-'));
+            server = selfSigned('localhost');
+            ({ cert: clientCert, key: clientKey } = selfSigned('iobroker-client'));
+        } catch {
+            this.skip();
+        }
+        brokerPort = ++port;
+        // trusts only the certificate of the client and refuses connections without one
+        broker = tls.createServer(
+            { cert: server!.cert, key: server!.key, ca: [clientCert], requestCert: true, rejectUnauthorized: true },
+            (socket: any) => {
+                peers.push(socket.getPeerCertificate()?.subject?.CN);
+                socket.on('error', () => {});
+                const connection = new Connection(socket);
+                connection.on('error', () => {});
+                connection.on('connect', () => connection.connack({ returnCode: 0 }));
+                connection.on('subscribe', (packet: any) =>
+                    connection.suback({ messageId: packet.messageId, granted: packet.subscriptions.map(() => 0) }),
+                );
+                connection.on('pingreq', () => connection.pingresp());
+            },
+        );
+        broker.on('tlsClientError', () => {});
+        broker.listen(brokerPort, '127.0.0.1', () => done());
+    });
+
+    afterEach(() => {
+        client?.destroy();
+        client = null;
+    });
+
+    after(done => {
+        if (certDir) {
+            rmSync(certDir, { recursive: true, force: true });
+        }
+        broker ? broker.close(() => done()) : done();
+    });
+
+    it('presents the selected client certificate to the broker', async () => {
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'certClient',
+            ssl: true,
+            // the broker has a self-signed certificate
+            rejectUnauthorized: false,
+            certPublic: 'iobroker-client',
+            certificates: { cert: clientCert, key: clientKey },
+        });
+        client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        assert.strictEqual((await adapter.getStateAsync('info.connection'))?.val, true);
+        assert.ok(
+            peers.includes('iobroker-client'),
+            `the broker must see the client certificate: ${JSON.stringify(peers)}`,
+        );
+    });
+
+    it('without client certificate the broker refuses it and the log names the setting', async () => {
+        const errors: string[] = [];
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'noCertClient',
+            ssl: true,
+            rejectUnauthorized: false,
+            reconnectPeriod: 60,
+        });
+        adapter.log.error = (text: string): void => {
+            errors.push(text);
+        };
+        client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        assert.notStrictEqual((await adapter.getStateAsync('info.connection'))?.val, true);
+        assert.ok(
+            errors.some(text => text.includes('client certificate')),
+            `the error must name the client certificate: ${JSON.stringify(errors)}`,
+        );
+    });
+});
+
+// "Send all states again every (s)": the states go to the broker again although they did not change (#371)
+describe('MQTT client: send all states again periodically (#371)', function () {
+    let simulatedServer: SimulatedServer | null = null;
+    let client: any;
+    let observer: any;
+    this.timeout(10000);
+
+    afterEach(done => {
+        observer?.destroy();
+        client?.destroy();
+        observer = client = null;
+        simulatedServer ? simulatedServer.stop(done) : done();
+        simulatedServer = null;
+    });
+
+    /**
+     * Starts a broker, an observer that records the payloads of "periodic/value" and the client.
+     *
+     * @param defaultQoS QoS of the published states; the simulated broker never confirms QoS 1
+     * @returns the received payloads (growing)
+     */
+    async function start(defaultQoS: 0 | 1): Promise<string[]> {
+        const config: Record<string, any> = {
+            port: ++port,
+            url: '127.0.0.1',
+            clientId: `republishClient${defaultQoS}`,
+            defaultQoS,
+            republishInterval: 1,
+        };
+        const adapter = new Adapter(config);
+        await adapter.setForeignObjectAsync('mqtt.0.periodic.value', {
+            _id: 'mqtt.0.periodic.value',
+            type: 'state',
+            common: { name: 'value', type: 'number', role: 'value', read: true, write: true },
+            native: {},
+        });
+        simulatedServer = new SimulatedServer({ port, dontSend: true });
+        const seen: string[] = [];
+        await new Promise<void>(resolve => {
+            observer = new ClientEmitter(
+                isConnected => isConnected && resolve(),
+                (topic, message) => topic.endsWith('periodic/value') && seen.push(message.toString()),
+                { url: `127.0.0.1:${port}`, clientId: `republishObserver${defaultQoS}` },
+            );
+        });
+        client = new Client(adapter, { 'mqtt.0.periodic.value': { val: 5, ack: true } });
+        return seen;
+    }
+
+    it('publishes the states again every interval', async () => {
+        const seen = await start(0);
+        await new Promise(resolve => setTimeout(resolve, 2600));
+        assert.ok(seen.length >= 2, `the state must be published again every second: ${JSON.stringify(seen)}`);
+        assert.ok(
+            seen.every(value => value === '5'),
+            `always the stored value: ${JSON.stringify(seen)}`,
+        );
+    });
+
+    it('a run the broker never confirms does not stop the next ones', async () => {
+        const seen = await start(1);
+        await new Promise(resolve => setTimeout(resolve, 3600));
+        assert.ok(seen.length >= 2, `a hanging run must be replaced: ${JSON.stringify(seen)}`);
+    });
+});
+
 describe('MQTT client: messages to a new topic', function () {
     const Server = require('../build/lib/MQTTServer').default;
     const mqtt = require('mqtt');

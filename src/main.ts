@@ -1,10 +1,11 @@
 import { Adapter, Credentials, type AdapterOptions } from '@iobroker/adapter-core';
-import type { connect as mqttConnect } from 'mqtt';
+import type { connect as mqttConnect, IClientOptions } from 'mqtt';
+import { readFileSync } from 'node:fs';
 import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
 import { checkPublicIP } from './lib/securityChecker';
-import { publishDefaultFix, publishOnSubscribeFix } from './lib/common';
+import { clientCertificateOptions, parsePublishMask, publishDefaultFix, publishOnSubscribeFix } from './lib/common';
 
 class MQTT extends Adapter {
     declare config: MqttAdapterConfig;
@@ -12,6 +13,8 @@ class MQTT extends Adapter {
     private checkTimeout: ioBroker.Timeout | undefined | null = null;
     private readonly messageboxRegex: RegExp = new RegExp('\\.messagebox$');
     private states: Record<string, ioBroker.State> = {};
+    /** States the "publish" mask excludes with "!" (#157) */
+    private publishExclusions: RegExp[] = [];
     private server: any = null;
     private client: MQTTClient | null = null;
 
@@ -57,6 +60,15 @@ class MQTT extends Adapter {
         if (this.config.ssl && this.config.type === 'server') {
             // Load certificates
             this.config.certificates = (await this.getCertificatesAsync())[0];
+        } else if (this.config.ssl && this.config.certPublic && this.config.certPrivate) {
+            // Client mode: the certificate of this client, for a broker that asks for one (#202)
+            try {
+                this.config.certificates = (await this.getCertificatesAsync())[0];
+            } catch (e) {
+                this.log.error(
+                    `Cannot load the client certificate "${this.config.certPublic}": ${e instanceof Error ? e.message : String(e)}. Connecting without it`,
+                );
+            }
         }
 
         // User and password from the central credential storage (#673)
@@ -151,6 +163,19 @@ class MQTT extends Adapter {
         // Objects deleted by the user: the topics have to create them again (see onObjectChange)
         await this.subscribeObjectsAsync('*');
 
+        // Entries with "!" in front are not published (#157)
+        const { patterns, exclusions } = parsePublishMask(this.config.publish);
+        this.publishExclusions = exclusions;
+        if (exclusions.length) {
+            this.log.info(
+                `Not publishing: ${this.config.publish
+                    .split(',')
+                    .map(p => p.trim())
+                    .filter(p => p.startsWith('!'))
+                    .join(', ')}`,
+            );
+        }
+
         // Subscribe on own variables to publish it.
         // "doNotSubscribeOwnStates" (client mode) skips this so states that were created from
         // received broker messages are not published back to the broker (loop protection, #414).
@@ -159,28 +184,19 @@ class MQTT extends Adapter {
             await this.readStatesForPattern(`${this.namespace}.*`);
         }
 
-        if (this.config.publish) {
-            const parts = this.config.publish
-                .split(',')
-                .map(p => p.trim())
-                .filter(p => p);
-            for (let t = 0; t < parts.length; t++) {
-                let part = parts[t];
-                if (this.config.type === 'client' && part === `${this.namespace}.*`) {
+        if (patterns.length) {
+            for (const { pattern, original } of patterns) {
+                if (this.config.type === 'client' && pattern === `${this.namespace}.*`) {
                     // it was subscribed earlier
                     continue;
                 }
-                if (part.includes('#')) {
-                    // an ioBroker ID never contains "/", so "mqtt/0/#" has to become "mqtt.0.*" to match anything
-                    const converted = part.replace(/\//g, '.').replace(/#/g, '*');
-                    this.config.type !== 'client' &&
-                        this.log.warn(
-                            `Used MQTT notation for ioBroker in pattern "${part}": use "${converted}" notation`,
-                        );
-                    part = converted;
+                if (pattern !== original && this.config.type !== 'client') {
+                    this.log.warn(
+                        `Used MQTT notation for ioBroker in pattern "${original}": use "${pattern}" notation`,
+                    );
                 }
-                await this.subscribeForeignStatesAsync(part);
-                await this.readStatesForPattern(part);
+                await this.subscribeForeignStatesAsync(pattern);
+                await this.readStatesForPattern(pattern);
             }
         } else if (this.config.type !== 'client') {
             this.log.warn(
@@ -194,6 +210,11 @@ class MQTT extends Adapter {
             (this.config.persistent as unknown as string) === 'true' || this.config.persistent === true;
         this.config.retransmitInterval = parseInt(this.config.retransmitInterval as unknown as string, 10) || 2000;
         this.config.retransmitCount = parseInt(this.config.retransmitCount as unknown as string, 10) || 10;
+        // seconds, 0 = off (#371)
+        this.config.republishInterval = Math.max(
+            0,
+            parseInt(this.config.republishInterval as unknown as string, 10) || 0,
+        );
 
         // Loop protection window (#414). A value received from the broker is not published back
         // within this time. Default 2000 ms; an explicit 0 disables the protection.
@@ -251,7 +272,7 @@ class MQTT extends Adapter {
                 this.states ||= {};
 
                 Object.keys(res)
-                    .filter(id => !this.messageboxRegex.test(id))
+                    .filter(id => !this.messageboxRegex.test(id) && !this.isExcludedFromPublish(id))
                     .forEach(id => {
                         if (!this.states[id]) {
                             this.states[id] = res[id];
@@ -407,9 +428,34 @@ class MQTT extends Adapter {
             }
         }
 
-        const _url = `mqtt${obj.message.ssl ? 's' : ''}://${obj.message.url}${obj.message.port ? `:${obj.message.port}` : ''}?clientId=ioBroker.${this.namespace}`;
         // the credentials are passed as options, so special characters in them do not break the URL
-        const _client = connect(_url, user ? { username: user, password: pass } : {});
+        const options: IClientOptions = user ? { username: user, password: pass } : {};
+        if (obj.message.ssl) {
+            // the same TLS settings as the connection of the instance
+            options.rejectUnauthorized = obj.message.rejectUnauthorized !== false;
+            try {
+                if (obj.message.selfSigned && obj.message.rootCertificatePath) {
+                    options.ca = readFileSync(obj.message.rootCertificatePath);
+                }
+                if (obj.message.certPublic && obj.message.certPrivate) {
+                    const [certificates] = await this.getCertificatesAsync(
+                        obj.message.certPublic,
+                        obj.message.certPrivate,
+                        obj.message.certChained || undefined,
+                    );
+                    Object.assign(options, clientCertificateOptions(certificates));
+                }
+            } catch (e) {
+                this.log.warn(
+                    `Error on mqtt test: cannot load the certificates: ${e instanceof Error ? e.message : String(e)}`,
+                );
+                this.sendTo(obj.from, obj.command, 'error', obj.callback);
+                return;
+            }
+        }
+
+        const _url = `mqtt${obj.message.ssl ? 's' : ''}://${obj.message.url}${obj.message.port ? `:${obj.message.port}` : ''}?clientId=ioBroker.${this.namespace}`;
+        const _client = connect(_url, options);
         // Set timeout for connection
         const timeout = this.setTimeout(() => {
             _client.end();
@@ -438,8 +484,21 @@ class MQTT extends Adapter {
         }
     };
 
+    /**
+     * Whether the "publish" mask excludes a state with an entry like `!javascript.0.private.*` (#157)
+     *
+     * @param id the state ID
+     * @returns true if the state is not published
+     */
+    isExcludedFromPublish(id: string): boolean {
+        return this.publishExclusions.some(regex => regex.test(id));
+    }
+
     onStateChange = (id: string, state: ioBroker.State | null | undefined): void => {
         this.log.debug(`stateChange ${id}: ${JSON.stringify(state)}`);
+        if (this.isExcludedFromPublish(id)) {
+            return;
+        }
         // State deleted
         if (!state) {
             delete this.states[id];

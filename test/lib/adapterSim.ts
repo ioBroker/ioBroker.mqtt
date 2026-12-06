@@ -10,7 +10,9 @@ export interface AdapterConfig {
     port?: number;
     ssl?: boolean;
     webSocket?: boolean;
-    certificates?: { cert: string; key: string } | null;
+    certificates?: { cert: string; key: string; ca?: string | string[] } | null;
+    rejectUnauthorized?: boolean;
+    certPublic?: string;
     // Additional fields consumed by the adapter-under-test (MQTTClient / MQTTServer)
     url?: string;
     connectTimeout?: number;

@@ -100,7 +100,7 @@
     "noReplayTopics_help": "Сохраненное значение этих тем не отправляется клиенту, который подписывается или подключается, ни через «При подписке отправлять», ни через «Выдавать собственные значения при старте». Сообщения, опубликованные позже, по-прежнему пересылаются. Используйте его для команд (например, «устройство/перезагрузка»), которые не должны запускаться повторно при каждом подключении. Разделяется запятой, как идентификатор ('evcc.loadpoints.*.planSoc') или фильтр MQTT ('homeassistant/#'). «*» и «#» соответствуют чему угодно, «+» — ровно одному уровню. Запись без подстановочного знака также охватывает все, что находится под ней.",
     "Binary topics (stored as files):": "Двоичные топики (сохраняются как файлы):",
     "Payloads of these topics are stored as files in the file storage instead of states. The state holds the file URL. Wildcards allowed (divided by comma, e.g. 'valetudo/+/map,zigbee.*.image')": "Данные этих топиков сохраняются как файлы в файловом хранилище, а не в состояниях. Состояние содержит URL файла. Допускаются подстановочные знаки (через запятую, например 'valetudo/+/map,zigbee.*.image')",
-    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance)": "Эти состояния будут опубликованы. Через запятую, например 'mqtt.X.*,javascript.*' (X = номер этого экземпляра)",
+    "These states will be published. Divided by comma, e.g. 'mqtt.X.*,javascript.*' (X = number of this instance). An entry with '!' in front is not published, e.g. '!javascript.0.private.*'": "Эти состояния будут опубликованы. Через запятую, например 'mqtt.X.*,javascript.*' (X = номер этого экземпляра). Запись с '!' в начале не публикуется, например '!javascript.0.private.*'",
     "Credentials:": "Учётные данные",
     "credentials_help": "Если выбрано, имя пользователя и пароль берутся из центрального хранилища учётных данных (Настройки → Учётные данные), а не из полей ниже",
     "Remove client objects after": "Удалять объекты клиентов через",
@@ -108,5 +108,8 @@
     "Keep alive (seconds)": "Keep alive (секунды)",
     "How often the connection to the broker is checked. A lost connection is noticed after about 1.5 times this time.": "Как часто проверяется соединение с брокером. Потерянное соединение обнаруживается примерно через 1,5 этого времени.",
     "Do not subscribe": "Не подписываться",
-    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Только отправлять состояния ioBroker брокеру и ничего не получать. Пустое поле шаблонов подписывается на все топики."
+    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Только отправлять состояния ioBroker брокеру и ничего не получать. Пустое поле шаблонов подписывается на все топики.",
+    "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Режим клиента: сертификат этого клиента и его закрытый ключ нужны, только если брокер требует клиентский сертификат (например, mosquitto с \"require_certificate true\"). Цепочка сертификатов отправляется вместе с ним. В остальных случаях оставьте поля пустыми.",
+    "Send all states again every (s):": "Повторно отправлять все состояния каждые (с)",
+    "republishInterval_help": "Повторно отправляет все состояния из маски публикации с этим интервалом в секундах, даже если они не изменились (режим сервера: каждому клиенту значения его подписок, как при подключении; \"Do not replay topics\" не отправляются). 0 = выкл."
 }
