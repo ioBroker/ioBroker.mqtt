@@ -1,10 +1,11 @@
 import { Adapter, Credentials, type AdapterOptions } from '@iobroker/adapter-core';
-import type { connect as mqttConnect } from 'mqtt';
+import type { connect as mqttConnect, IClientOptions } from 'mqtt';
+import { readFileSync } from 'node:fs';
 import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
 import { checkPublicIP } from './lib/securityChecker';
-import { publishDefaultFix, publishOnSubscribeFix } from './lib/common';
+import { clientCertificateOptions, publishDefaultFix, publishOnSubscribeFix } from './lib/common';
 
 class MQTT extends Adapter {
     declare config: MqttAdapterConfig;
@@ -57,6 +58,15 @@ class MQTT extends Adapter {
         if (this.config.ssl && this.config.type === 'server') {
             // Load certificates
             this.config.certificates = (await this.getCertificatesAsync())[0];
+        } else if (this.config.ssl && this.config.certPublic && this.config.certPrivate) {
+            // Client mode: the certificate of this client, for a broker that asks for one (#202)
+            try {
+                this.config.certificates = (await this.getCertificatesAsync())[0];
+            } catch (e) {
+                this.log.error(
+                    `Cannot load the client certificate "${this.config.certPublic}": ${e instanceof Error ? e.message : String(e)}. Connecting without it`,
+                );
+            }
         }
 
         // User and password from the central credential storage (#673)
@@ -407,9 +417,34 @@ class MQTT extends Adapter {
             }
         }
 
-        const _url = `mqtt${obj.message.ssl ? 's' : ''}://${obj.message.url}${obj.message.port ? `:${obj.message.port}` : ''}?clientId=ioBroker.${this.namespace}`;
         // the credentials are passed as options, so special characters in them do not break the URL
-        const _client = connect(_url, user ? { username: user, password: pass } : {});
+        const options: IClientOptions = user ? { username: user, password: pass } : {};
+        if (obj.message.ssl) {
+            // the same TLS settings as the connection of the instance
+            options.rejectUnauthorized = obj.message.rejectUnauthorized !== false;
+            try {
+                if (obj.message.selfSigned && obj.message.rootCertificatePath) {
+                    options.ca = readFileSync(obj.message.rootCertificatePath);
+                }
+                if (obj.message.certPublic && obj.message.certPrivate) {
+                    const [certificates] = await this.getCertificatesAsync(
+                        obj.message.certPublic,
+                        obj.message.certPrivate,
+                        obj.message.certChained || undefined,
+                    );
+                    Object.assign(options, clientCertificateOptions(certificates));
+                }
+            } catch (e) {
+                this.log.warn(
+                    `Error on mqtt test: cannot load the certificates: ${e instanceof Error ? e.message : String(e)}`,
+                );
+                this.sendTo(obj.from, obj.command, 'error', obj.callback);
+                return;
+            }
+        }
+
+        const _url = `mqtt${obj.message.ssl ? 's' : ''}://${obj.message.url}${obj.message.port ? `:${obj.message.port}` : ''}?clientId=ioBroker.${this.namespace}`;
+        const _client = connect(_url, options);
         // Set timeout for connection
         const timeout = this.setTimeout(() => {
             _client.end();

@@ -17,6 +17,7 @@ const {
     publishDefaultFix,
     replayMode,
     publishOnSubscribeFix,
+    clientCertificateOptions,
 } = require('../build/lib/common');
 
 // Minimal adapter stub – convertMessage only uses `log` (for the invalid-JSON debug branch).
@@ -510,5 +511,27 @@ describe('Namespace of the instance is compared up to the dot', () => {
         assert.strictEqual(convertID2topic('mqtt.10.a', null, '', 'mqtt.1', ''), 'mqtt/10/a');
         assert.strictEqual(convertID2topic('mqtt.1.a', null, '', 'mqtt.1', ''), 'a');
         assert.strictEqual(convertID2topic('mqtt.10.a', 'mqtt.10.*', '', 'mqtt.1', ''), 'mqtt/10/a');
+    });
+});
+
+describe('clientCertificateOptions (#202)', () => {
+    it('gives nothing without certificate or key', () => {
+        assert.strictEqual(clientCertificateOptions(undefined), undefined);
+        assert.strictEqual(clientCertificateOptions(null), undefined);
+        assert.strictEqual(clientCertificateOptions({ cert: 'C', key: '' }), undefined);
+        assert.strictEqual(clientCertificateOptions({ cert: '', key: 'K' }), undefined);
+    });
+    it('gives certificate and key', () => {
+        assert.deepStrictEqual(clientCertificateOptions({ cert: 'C\n', key: 'K' }), { cert: 'C', key: 'K' });
+    });
+    it('sends the chained certificates along with the certificate, as list or as text', () => {
+        assert.deepStrictEqual(clientCertificateOptions({ cert: 'C', key: 'K', ca: ['I1\n', ' ', 'I2'] }), {
+            cert: 'C\nI1\nI2',
+            key: 'K',
+        });
+        assert.deepStrictEqual(clientCertificateOptions({ cert: 'C', key: 'K', ca: 'I1' }), {
+            cert: 'C\nI1',
+            key: 'K',
+        });
     });
 });

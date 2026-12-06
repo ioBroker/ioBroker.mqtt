@@ -698,3 +698,27 @@ export function publishOnSubscribeFix(setting: unknown): { publishOnSubscribe: R
     }
     return null;
 }
+
+/**
+ * The certificate a client presents to a broker that asks for one (#202): the certificate and its
+ * private key from the certificates of ioBroker. A chained certificate (the intermediate
+ * certificates) is sent along with it, so the broker can build the chain; it does not change which
+ * brokers this client trusts.
+ *
+ * @param certificates the certificates js-controller loaded for the instance
+ * @returns the `cert` and `key` options of the TLS connection, or undefined without certificate
+ */
+export function clientCertificateOptions(
+    certificates: ioBroker.Certificates | null | undefined,
+): { cert: string; key: string } | undefined {
+    if (!certificates?.cert || !certificates.key) {
+        return undefined;
+    }
+    // js-controller hands the chained certificates out as a list, although the type says string
+    const chain = certificates.ca as string | string[] | undefined;
+    const chained = (Array.isArray(chain) ? chain : chain ? [chain] : []).map(c => c.trim()).filter(Boolean);
+    return {
+        cert: [certificates.cert.trim(), ...chained].join('\n'),
+        key: certificates.key,
+    };
+}
