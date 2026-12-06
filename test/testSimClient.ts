@@ -721,3 +721,50 @@ describe('MQTT client: subscription QoS, publish on start, MQTT 5 session', func
         assert.strictEqual(after, before);
     });
 });
+
+describe('MQTT client: messages to a new topic', function () {
+    const Server = require('../build/lib/MQTTServer').default;
+    const mqtt = require('mqtt');
+    this.timeout(10000);
+
+    it('are all written in the order they came while the object is created', async () => {
+        const brokerPort = ++port;
+        const brokerAdapter = new Adapter({ port: brokerPort, defaultQoS: 0, onchange: true });
+        const broker = new Server(brokerAdapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientOrder',
+            patterns: 'corder/#',
+            onchange: true,
+        });
+        const written: unknown[] = [];
+        const setState = adapter.setForeignStateAsync.bind(adapter);
+        adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+            if (id === 'mqtt.0.corder.new') {
+                written.push(typeof state === 'object' && state !== null ? state.val : state);
+            }
+            return (setState as any)(id, state, ...rest);
+        }) as typeof adapter.setForeignStateAsync;
+        const client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        const publisher = mqtt.connect(`mqtt://127.0.0.1:${brokerPort}`, {
+            clientId: 'clientOrderPub',
+            reconnectPeriod: 0,
+        });
+        await new Promise(resolve => publisher.on('connect', resolve));
+        // no await between them: all four reach the client while it creates the object of the topic
+        for (const value of ['a', 'b', 'c', 'd']) {
+            publisher.publish('corder/new', value, { qos: 0 });
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000));
+
+        publisher.end(true);
+        client.destroy();
+        await new Promise(resolve => broker.destroy(resolve));
+        assert.deepStrictEqual(written, ['a', 'b', 'c', 'd'], 'before, only "a" was written');
+    });
+});
