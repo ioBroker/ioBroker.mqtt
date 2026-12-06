@@ -18,6 +18,7 @@ const {
     replayMode,
     publishOnSubscribeFix,
     clientCertificateOptions,
+    parsePublishMask,
 } = require('../build/lib/common');
 
 // Minimal adapter stub – convertMessage only uses `log` (for the invalid-JSON debug branch).
@@ -533,5 +534,51 @@ describe('clientCertificateOptions (#202)', () => {
             cert: 'C\nI1',
             key: 'K',
         });
+    });
+});
+
+describe('parsePublishMask (#157)', () => {
+    const excluded = (mask: string, id: string): boolean =>
+        parsePublishMask(mask).exclusions.some((r: RegExp) => r.test(id));
+
+    it('keeps the patterns to subscribe, trimmed and without empty entries', () => {
+        assert.deepStrictEqual(parsePublishMask(' javascript.0.* , ,mqtt.0.*').patterns, [
+            { pattern: 'javascript.0.*', original: 'javascript.0.*' },
+            { pattern: 'mqtt.0.*', original: 'mqtt.0.*' },
+        ]);
+        assert.deepStrictEqual(parsePublishMask(undefined), { patterns: [], exclusions: [] });
+    });
+    it('takes MQTT notation as ioBroker notation', () => {
+        assert.deepStrictEqual(parsePublishMask('mqtt/0/#').patterns, [{ pattern: 'mqtt.0.*', original: 'mqtt/0/#' }]);
+        assert.ok(excluded('!mqtt/0/secret/#', 'mqtt.0.secret.a'));
+        assert.ok(!excluded('!mqtt/0/secret/#', 'mqtt.0.secretive'));
+    });
+    it('an entry with "!" is an exclusion and not subscribed', () => {
+        const { patterns, exclusions } = parsePublishMask('javascript.0.*, !javascript.0.private.*, ! hm-rpc.0.x');
+        assert.deepStrictEqual(
+            patterns.map((p: { pattern: string }) => p.pattern),
+            ['javascript.0.*'],
+        );
+        assert.strictEqual(exclusions.length, 2);
+    });
+    it('an exclusion with wildcard matches like the publish mask', () => {
+        const mask = 'javascript.0.*, !javascript.0.private.*, !*.temp';
+        assert.ok(excluded(mask, 'javascript.0.private.a'));
+        assert.ok(excluded(mask, 'javascript.0.private.a.b'));
+        assert.ok(excluded(mask, 'javascript.0.private'));
+        assert.ok(excluded(mask, 'hm-rpc.0.room.temp'));
+        assert.ok(!excluded(mask, 'javascript.0.privateer'));
+        assert.ok(!excluded(mask, 'javascript.0.public.a'));
+        assert.ok(!excluded(mask, 'hm-rpc.0.room.temperature'));
+    });
+    it('an exclusion without wildcard matches the ID and everything below it, but not a part of a name', () => {
+        const mask = '*, !javascript.0.private';
+        assert.ok(excluded(mask, 'javascript.0.private'));
+        assert.ok(excluded(mask, 'javascript.0.private.a'));
+        assert.ok(!excluded(mask, 'javascript.0.privateer'));
+    });
+    it('takes characters that are special in regular expressions literally', () => {
+        assert.ok(excluded('!a.(b).c', 'a.(b).c'));
+        assert.ok(!excluded('!a.(b).c', 'a.b.c'));
     });
 });

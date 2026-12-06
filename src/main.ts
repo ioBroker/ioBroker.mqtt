@@ -5,7 +5,7 @@ import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
 import { checkPublicIP } from './lib/securityChecker';
-import { clientCertificateOptions, publishDefaultFix, publishOnSubscribeFix } from './lib/common';
+import { clientCertificateOptions, parsePublishMask, publishDefaultFix, publishOnSubscribeFix } from './lib/common';
 
 class MQTT extends Adapter {
     declare config: MqttAdapterConfig;
@@ -13,6 +13,8 @@ class MQTT extends Adapter {
     private checkTimeout: ioBroker.Timeout | undefined | null = null;
     private readonly messageboxRegex: RegExp = new RegExp('\\.messagebox$');
     private states: Record<string, ioBroker.State> = {};
+    /** States the "publish" mask excludes with "!" (#157) */
+    private publishExclusions: RegExp[] = [];
     private server: any = null;
     private client: MQTTClient | null = null;
 
@@ -161,6 +163,19 @@ class MQTT extends Adapter {
         // Objects deleted by the user: the topics have to create them again (see onObjectChange)
         await this.subscribeObjectsAsync('*');
 
+        // Entries with "!" in front are not published (#157)
+        const { patterns, exclusions } = parsePublishMask(this.config.publish);
+        this.publishExclusions = exclusions;
+        if (exclusions.length) {
+            this.log.info(
+                `Not publishing: ${this.config.publish
+                    .split(',')
+                    .map(p => p.trim())
+                    .filter(p => p.startsWith('!'))
+                    .join(', ')}`,
+            );
+        }
+
         // Subscribe on own variables to publish it.
         // "doNotSubscribeOwnStates" (client mode) skips this so states that were created from
         // received broker messages are not published back to the broker (loop protection, #414).
@@ -169,28 +184,19 @@ class MQTT extends Adapter {
             await this.readStatesForPattern(`${this.namespace}.*`);
         }
 
-        if (this.config.publish) {
-            const parts = this.config.publish
-                .split(',')
-                .map(p => p.trim())
-                .filter(p => p);
-            for (let t = 0; t < parts.length; t++) {
-                let part = parts[t];
-                if (this.config.type === 'client' && part === `${this.namespace}.*`) {
+        if (patterns.length) {
+            for (const { pattern, original } of patterns) {
+                if (this.config.type === 'client' && pattern === `${this.namespace}.*`) {
                     // it was subscribed earlier
                     continue;
                 }
-                if (part.includes('#')) {
-                    // an ioBroker ID never contains "/", so "mqtt/0/#" has to become "mqtt.0.*" to match anything
-                    const converted = part.replace(/\//g, '.').replace(/#/g, '*');
-                    this.config.type !== 'client' &&
-                        this.log.warn(
-                            `Used MQTT notation for ioBroker in pattern "${part}": use "${converted}" notation`,
-                        );
-                    part = converted;
+                if (pattern !== original && this.config.type !== 'client') {
+                    this.log.warn(
+                        `Used MQTT notation for ioBroker in pattern "${original}": use "${pattern}" notation`,
+                    );
                 }
-                await this.subscribeForeignStatesAsync(part);
-                await this.readStatesForPattern(part);
+                await this.subscribeForeignStatesAsync(pattern);
+                await this.readStatesForPattern(pattern);
             }
         } else if (this.config.type !== 'client') {
             this.log.warn(
@@ -261,7 +267,7 @@ class MQTT extends Adapter {
                 this.states ||= {};
 
                 Object.keys(res)
-                    .filter(id => !this.messageboxRegex.test(id))
+                    .filter(id => !this.messageboxRegex.test(id) && !this.isExcludedFromPublish(id))
                     .forEach(id => {
                         if (!this.states[id]) {
                             this.states[id] = res[id];
@@ -473,8 +479,21 @@ class MQTT extends Adapter {
         }
     };
 
+    /**
+     * Whether the "publish" mask excludes a state with an entry like `!javascript.0.private.*` (#157)
+     *
+     * @param id the state ID
+     * @returns true if the state is not published
+     */
+    isExcludedFromPublish(id: string): boolean {
+        return this.publishExclusions.some(regex => regex.test(id));
+    }
+
     onStateChange = (id: string, state: ioBroker.State | null | undefined): void => {
         this.log.debug(`stateChange ${id}: ${JSON.stringify(state)}`);
+        if (this.isExcludedFromPublish(id)) {
+            return;
+        }
         // State deleted
         if (!state) {
             delete this.states[id];
