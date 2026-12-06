@@ -1,6 +1,6 @@
 import { Adapter, Credentials, type AdapterOptions } from '@iobroker/adapter-core';
-import { connect } from 'mqtt';
-import MQTTClient from './lib/MQTTClient';
+import type { connect as mqttConnect } from 'mqtt';
+import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
 import { checkPublicIP } from './lib/securityChecker';
@@ -207,8 +207,10 @@ class MQTT extends Adapter {
         }
         // If no subscription, start client or server
         if (this.config.type === 'client') {
+            // eslint-disable-next-line @typescript-eslint/no-require-imports -- Keep the client library out of server mode.
+            const { default: Client }: { default: typeof MQTTClient } = require('./lib/MQTTClient');
             this.config.clientId = this.config.clientId || `${this.host || 'mqtt'}.${this.namespace}`;
-            this.client = new MQTTClient(this, this.states);
+            this.client = new Client(this, this.states);
         } else {
             this.server = new MQTTServer(this, this.states);
 
@@ -379,6 +381,15 @@ class MQTT extends Adapter {
      * @param obj The `test` message: `url`, `port`, `ssl` and either `user`/`pass` or `credentialId`
      */
     async testConnection(obj: ioBroker.Message): Promise<void> {
+        // MQTT.js is loaded only here (and in client mode); if that fails, the admin still gets an answer
+        let connect: typeof mqttConnect;
+        try {
+            ({ connect } = await import('mqtt'));
+        } catch (e) {
+            this.log.warn(`Error on mqtt test: cannot load MQTT.js: ${(e as Error).message}`);
+            this.sendTo(obj.from, obj.command, 'error', obj.callback);
+            return;
+        }
         let user: string = obj.message.user || '';
         let pass: string = obj.message.pass || '';
         if (obj.message.credentialId) {

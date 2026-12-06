@@ -1,5 +1,5 @@
 import https from 'node:https';
-import { connect, type MqttClient, type IClientOptions } from 'mqtt';
+import type { connect as mqttConnect, MqttClient, IClientOptions } from 'mqtt';
 
 function _getPublicIP(): Promise<string> {
     return new Promise((resolve, reject) => {
@@ -15,7 +15,15 @@ function _getPublicIP(): Promise<string> {
     });
 }
 
-function _checkMqttServer(url: string): Promise<void> {
+async function _checkMqttServer(url: string): Promise<void> {
+    // A rejection means "reachable without protection", so a failing import must not reject:
+    // without MQTT.js the server simply cannot be checked
+    let connect: typeof mqttConnect;
+    try {
+        ({ connect } = await import('mqtt'));
+    } catch {
+        return;
+    }
     return new Promise<void>((resolve, reject) => {
         const opts: IClientOptions = {
             clientId: 'ioBrokerChecker',
