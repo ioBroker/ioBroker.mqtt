@@ -210,6 +210,11 @@ class MQTT extends Adapter {
             (this.config.persistent as unknown as string) === 'true' || this.config.persistent === true;
         this.config.retransmitInterval = parseInt(this.config.retransmitInterval as unknown as string, 10) || 2000;
         this.config.retransmitCount = parseInt(this.config.retransmitCount as unknown as string, 10) || 10;
+        // seconds, 0 = off (#371)
+        this.config.republishInterval = Math.max(
+            0,
+            parseInt(this.config.republishInterval as unknown as string, 10) || 0,
+        );
 
         // Loop protection window (#414). A value received from the broker is not published back
         // within this time. Default 2000 ms; an explicit 0 disables the protection.

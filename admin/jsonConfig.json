@@ -476,6 +476,17 @@
                     "lg": 3,
                     "xl": 3
                 },
+                "republishInterval": {
+                    "type": "number",
+                    "label": "Send all states again every (s):",
+                    "min": 0,
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 6,
+                    "lg": 3,
+                    "xl": 3,
+                    "help": "republishInterval_help"
+                },
                 "debug": {
                     "type": "checkbox",
                     "label": "Trace output for every message:",

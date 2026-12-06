@@ -859,3 +859,69 @@ describe('MQTT client: client certificate (#202)', function () {
         );
     });
 });
+
+// "Send all states again every (s)": the states go to the broker again although they did not change (#371)
+describe('MQTT client: send all states again periodically (#371)', function () {
+    let simulatedServer: SimulatedServer | null = null;
+    let client: any;
+    let observer: any;
+    this.timeout(10000);
+
+    afterEach(done => {
+        observer?.destroy();
+        client?.destroy();
+        observer = client = null;
+        simulatedServer ? simulatedServer.stop(done) : done();
+        simulatedServer = null;
+    });
+
+    /**
+     * Starts a broker, an observer that records the payloads of "periodic/value" and the client.
+     *
+     * @param defaultQoS QoS of the published states; the simulated broker never confirms QoS 1
+     * @returns the received payloads (growing)
+     */
+    async function start(defaultQoS: 0 | 1): Promise<string[]> {
+        const config: Record<string, any> = {
+            port: ++port,
+            url: '127.0.0.1',
+            clientId: `republishClient${defaultQoS}`,
+            defaultQoS,
+            republishInterval: 1,
+        };
+        const adapter = new Adapter(config);
+        await adapter.setForeignObjectAsync('mqtt.0.periodic.value', {
+            _id: 'mqtt.0.periodic.value',
+            type: 'state',
+            common: { name: 'value', type: 'number', role: 'value', read: true, write: true },
+            native: {},
+        });
+        simulatedServer = new SimulatedServer({ port, dontSend: true });
+        const seen: string[] = [];
+        await new Promise<void>(resolve => {
+            observer = new ClientEmitter(
+                isConnected => isConnected && resolve(),
+                (topic, message) => topic.endsWith('periodic/value') && seen.push(message.toString()),
+                { url: `127.0.0.1:${port}`, clientId: `republishObserver${defaultQoS}` },
+            );
+        });
+        client = new Client(adapter, { 'mqtt.0.periodic.value': { val: 5, ack: true } });
+        return seen;
+    }
+
+    it('publishes the states again every interval', async () => {
+        const seen = await start(0);
+        await new Promise(resolve => setTimeout(resolve, 2600));
+        assert.ok(seen.length >= 2, `the state must be published again every second: ${JSON.stringify(seen)}`);
+        assert.ok(
+            seen.every(value => value === '5'),
+            `always the stored value: ${JSON.stringify(seen)}`,
+        );
+    });
+
+    it('a run the broker never confirms does not stop the next ones', async () => {
+        const seen = await start(1);
+        await new Promise(resolve => setTimeout(resolve, 3600));
+        assert.ok(seen.length >= 2, `a hanging run must be replaced: ${JSON.stringify(seen)}`);
+    });
+});

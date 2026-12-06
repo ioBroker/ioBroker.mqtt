@@ -394,6 +394,7 @@
     "noSubscriptions": false,
     "onchange": true,
     "publishAllOnStart": true,
+    "republishInterval": 0,
     "debug": false,
     "publish": "mqtt.0.*",
     "publishDefaultChecked": false,

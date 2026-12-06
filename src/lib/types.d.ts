@@ -30,6 +30,8 @@ export interface MqttAdapterConfig {
     noSubscriptions?: boolean;
     onchange: boolean;
     publishAllOnStart: boolean;
+    /** Publish all states again every this many seconds, 0 = off (#371) */
+    republishInterval: number;
     debug: boolean;
     publish: string;
     /** Set on the first start: the default "publish" mask was checked for this instance (#702) */
