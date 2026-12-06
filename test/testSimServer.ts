@@ -4292,3 +4292,243 @@ describe('MQTT server: messages to a new topic', function () {
         assert.strictEqual(states['mqtt.0.order.new'].val, 'd');
     });
 });
+
+describe('MQTT server: QoS of forwarded messages (#715)', function () {
+    const mqtt = require('mqtt');
+    this.timeout(20000);
+    let suitePort: number;
+    let open: any[] = [];
+    let server: any = null;
+    let adapter: Adapter;
+
+    const wait = (ms: number): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+    /**
+     * Starts a server with its own port, so every test gets fresh connections and sessions.
+     *
+     * @param config Settings of the instance
+     */
+    async function start(config: Record<string, any> = {}): Promise<void> {
+        suitePort = ++port;
+        adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true, extraSet: true, ...config });
+        server = new Server(adapter, {});
+        await wait(200);
+    }
+
+    afterEach(async () => {
+        for (const client of open) {
+            try {
+                client.end(true);
+            } catch {
+                /* ignore */
+            }
+        }
+        open = [];
+        if (server) {
+            await new Promise<void>(resolve => server.destroy(() => resolve()));
+            server = null;
+        }
+    });
+
+    type Received = { topic: string; payload: string; qos: number; properties?: any };
+
+    /**
+     * Connects a real mqtt.js client that records everything it receives, from the first packet on.
+     *
+     * @param clientId The client id
+     * @param version The protocol level to announce
+     * @param clean false to keep a persistent session
+     * @returns The connected client, its messages in `got`
+     */
+    async function connect(clientId: string, version: 4 | 5 = 4, clean = true): Promise<any> {
+        const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+            protocolId: 'MQTT',
+            protocolVersion: version,
+            clientId,
+            clean,
+            reconnectPeriod: 0,
+            connectTimeout: 5000,
+        });
+        open.push(client);
+        client.got = [] as Received[];
+        client.on('message', (topic: string, payload: Buffer, packet: any) =>
+            client.got.push({ topic, payload: payload.toString(), qos: packet.qos, properties: packet.properties }),
+        );
+        await new Promise<void>((resolve, reject) => {
+            client.on('connect', () => resolve());
+            client.on('error', reject);
+        });
+        return client;
+    }
+
+    /**
+     * Lets the server forward a value another adapter wrote, as js-controller reports it.
+     *
+     * @param id The state ID
+     * @param val The value
+     * @param from The writer
+     */
+    async function changedInIoBroker(id: string, val: number, from = 'system.adapter.javascript.0'): Promise<void> {
+        if (!(await adapter.getForeignObjectAsync(id))) {
+            await adapter.setForeignObjectAsync(id, {
+                _id: id,
+                type: 'state',
+                common: { name: id, type: 'number', role: 'value', read: true, write: true },
+                native: {},
+            });
+        }
+        await adapter.setForeignStateAsync(id, val, true);
+        server.onStateChange(id, { val, ack: true, from, ts: Date.now() });
+    }
+
+    it('a message published with QoS 0 reaches a QoS 2 subscription with QoS 0 (MQTT-3.8.4-6)', async () => {
+        await start();
+        const subscriber = await connect('lowSub');
+        await subscriber.subscribeAsync('fq/low', { qos: 2 });
+        const publisher = await connect('lowPub');
+        await publisher.publishAsync('fq/low', 'a', { qos: 0 });
+        await wait(500);
+        assert.deepStrictEqual(
+            subscriber.got.map((m: Received) => m.qos),
+            [0],
+        );
+    });
+
+    it('a message published with QoS 2 reaches a QoS 1 subscription with QoS 1', async () => {
+        await start();
+        const subscriber = await connect('highSub');
+        await subscriber.subscribeAsync('fq/high', { qos: 1 });
+        const publisher = await connect('highPub');
+        await publisher.publishAsync('fq/high', 'b', { qos: 2 });
+        await wait(500);
+        assert.deepStrictEqual(
+            subscriber.got.map((m: Received) => m.qos),
+            [1],
+        );
+    });
+
+    it('a value from ioBroker goes out with the QoS of the subscription', async () => {
+        await start();
+        const subscriber = await connect('iobSub');
+        await subscriber.subscribeAsync('fq/iob', { qos: 2 });
+        await changedInIoBroker('mqtt.0.fq.iob', 5);
+        await wait(500);
+        assert.deepStrictEqual(
+            subscriber.got.map((m: Received) => [m.payload, m.qos]),
+            [['5', 2]],
+        );
+    });
+
+    it('without "onchange" the value written for a client keeps the QoS it was published with', async () => {
+        await start({ onchange: false });
+        const subscriber = await connect('slowSub');
+        await subscriber.subscribeAsync('fq/slow', { qos: 2 });
+        const publisher = await connect('slowPub');
+        await publisher.publishAsync('fq/slow', '1', { qos: 0 });
+        await wait(300);
+        // js-controller reports the value back with the instance as writer
+        const written = await adapter.getForeignStateAsync('mqtt.0.fq.slow');
+        server.onStateChange('mqtt.0.fq.slow', { ...written, from: 'system.adapter.mqtt.0' });
+        await wait(300);
+        // the next value comes from another adapter: the QoS of the subscription
+        await changedInIoBroker('mqtt.0.fq.slow', 2);
+        await wait(300);
+        assert.deepStrictEqual(
+            subscriber.got.map((m: Received) => [m.payload, m.qos]),
+            [
+                ['1', 0],
+                ['2', 2],
+            ],
+        );
+    });
+
+    it('overlapping subscriptions deliver one message with the highest QoS (MQTT-3.3.5-1)', async () => {
+        await start();
+        const subscriber = await connect('overlapSub');
+        await subscriber.subscribeAsync('ov/a', { qos: 0 });
+        await subscriber.subscribeAsync('ov/#', { qos: 1 });
+        const publisher = await connect('overlapPub');
+        await publisher.publishAsync('ov/a', 'p', { qos: 2 });
+        await wait(300);
+        await changedInIoBroker('mqtt.0.ov.a', 7);
+        await wait(300);
+        assert.deepStrictEqual(
+            subscriber.got.map((m: Received) => [m.payload, m.qos]),
+            [
+                ['p', 1],
+                ['7', 1],
+            ],
+        );
+    });
+
+    it('MQTT 5: one message carries the identifiers of all matching subscriptions (MQTT-5.0 3.3.4)', async () => {
+        await start();
+        const subscriber = await connect('sidSub', 5);
+        await subscriber.subscribeAsync({ 'sid/a': { qos: 1 } }, { properties: { subscriptionIdentifier: 3 } });
+        await subscriber.subscribeAsync({ 'sid/+': { qos: 0 } }, { properties: { subscriptionIdentifier: 4 } });
+        const publisher = await connect('sidPub', 5);
+        await publisher.publishAsync('sid/a', 'x', { qos: 1 });
+        await wait(500);
+        assert.strictEqual(subscriber.got.length, 1, 'one message for both subscriptions');
+        assert.strictEqual(subscriber.got[0].qos, 1);
+        assert.deepStrictEqual([...subscriber.got[0].properties.subscriptionIdentifier].sort(), [3, 4]);
+    });
+
+    it('MQTT 5: an own message still arrives through a subscription without "No Local"', async () => {
+        await start();
+        const client = await connect('nlBoth', 5);
+        await client.subscribeAsync({ 'nlx/a': { qos: 0, nl: true } }, { properties: { subscriptionIdentifier: 5 } });
+        await client.subscribeAsync({ 'nlx/#': { qos: 1 } }, { properties: { subscriptionIdentifier: 6 } });
+        // a command: only that goes back to its publisher with extraSet (#349)
+        await client.publishAsync('nlx/a/set', 'z', { qos: 1 });
+        await wait(500);
+        assert.deepStrictEqual(
+            client.got.map((m: Received) => [m.topic, m.qos, m.properties?.subscriptionIdentifier]),
+            [['nlx/a/set', 1, 6]],
+        );
+    });
+
+    it('an offline session keeps a message with the QoS it is delivered with', async () => {
+        await start();
+        const offline = await connect('offSub', 4, false);
+        await offline.subscribeAsync('off/q', { qos: 1 });
+        offline.end(true);
+        await wait(200);
+
+        const publisher = await connect('offPub');
+        await publisher.publishAsync('off/q', 'kept', { qos: 2 });
+        await wait(300);
+
+        const back = await connect('offSub', 4, false);
+        await wait(500);
+        assert.deepStrictEqual(
+            back.got.map((m: Received) => [m.payload, m.qos]),
+            [['kept', 1]],
+        );
+    });
+
+    it('a QoS 0 message kept for an offline session is sent once after the reconnect', async () => {
+        await start();
+        const offline = await connect('offZero', 4, false);
+        await offline.subscribeAsync('off/zero', { qos: 0 });
+        offline.end(true);
+        await wait(200);
+
+        const publisher = await connect('offZeroPub');
+        await publisher.publishAsync('off/zero', 'once', { qos: 1 });
+        await wait(300);
+
+        const back = await connect('offZero', 4, false);
+        await wait(500);
+        back.end(true);
+        await wait(200);
+        // the next reconnect must not get it again
+        const again = await connect('offZero', 4, false);
+        await wait(500);
+        assert.deepStrictEqual(
+            back.got.map((m: Received) => [m.payload, m.qos]),
+            [['once', 0]],
+        );
+        assert.deepStrictEqual(again.got, []);
+    });
+});
