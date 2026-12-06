@@ -240,6 +240,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (@Schimi1983) Client mode: messages that arrive quickly one after the other on a new topic are all written, in the order they came; before, only the first one was written and the others were lost
 - (@Schimi1983) Server mode: messages that a client sends quickly one after the other to a new topic are written in the order they came; before, the first one could overwrite the later ones. Topics of instance 10 and higher (e.g. `mqtt/10/a`) are no longer taken for topics of instance 1. A "publish" mask in MQTT notation like `mqtt/0/#` now works (`mqtt.0.*`), and a `sendTo` without topic or ID is answered with an error instead of breaking the message handling
 - (@NurPech) Server mode: new setting "Do not replay topics". The stored value of the listed topics is not sent to a client on subscribe or on connect, so a command published once (e.g. `restart`) is not executed again every time the device reconnects. Messages published later are still forwarded. The list is empty by default and nothing changes then (#709)
 - (@Schimi1983) Client mode: the topics are subscribed with the "Default QoS" (before always QoS 0), and a refused subscription is logged. "Publish all states at start" no longer stops at the first state without object. "Persistent session" now also works with MQTT 5. The adapter no longer installs a process-wide handler for uncaught errors, which in compact mode swallowed the errors of all adapters in the same process
