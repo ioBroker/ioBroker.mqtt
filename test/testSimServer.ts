@@ -4088,3 +4088,37 @@ describe('MQTT server: values sent on subscribe and on connect', function () {
         assert.strictEqual(seen.length, 0, 'without a readable list nothing of this instance is retained');
     });
 });
+
+describe('MQTT server: messages to a new topic', function () {
+    const mqtt = require('mqtt');
+    this.timeout(15000);
+
+    it('are written in the order they came while the object is created', async () => {
+        const serverPort = ++port;
+        const adapter = new Adapter({ port: serverPort, defaultQoS: 0, onchange: true });
+        const written: unknown[] = [];
+        const setState = adapter.setForeignStateAsync.bind(adapter);
+        adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+            if (id === 'mqtt.0.order.new') {
+                written.push(typeof state === 'object' && state !== null ? state.val : state);
+            }
+            return (setState as any)(id, state, ...rest);
+        }) as typeof adapter.setForeignStateAsync;
+        const states: Record<string, any> = {};
+        const server = new Server(adapter, states);
+        await new Promise(resolve => setTimeout(resolve, 200));
+
+        const client = mqtt.connect(`mqtt://127.0.0.1:${serverPort}`, { clientId: 'orderPub', reconnectPeriod: 0 });
+        await new Promise(resolve => client.on('connect', resolve));
+        // no await between them: all four arrive while the object of the topic is still being created
+        for (const value of ['a', 'b', 'c', 'd']) {
+            client.publish('order/new', value, { qos: 0 });
+        }
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        client.end(true);
+        await new Promise(resolve => server.destroy(resolve));
+        assert.deepStrictEqual(written, ['a', 'b', 'c', 'd']);
+        assert.strictEqual(states['mqtt.0.order.new'].val, 'd');
+    });
+});
