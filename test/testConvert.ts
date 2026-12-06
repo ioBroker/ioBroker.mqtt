@@ -499,3 +499,16 @@ describe('replayMode and publishOnSubscribeFix (#314)', () => {
         assert.strictEqual(publishOnSubscribeFix('all'), null);
     });
 });
+
+describe('Namespace of the instance is compared up to the dot', () => {
+    it('a topic of instance 10 is not cut as one of instance 1', () => {
+        assert.strictEqual(convertTopic2id('mqtt/10/a', false, '', 'mqtt.1'), 'mqtt.10.a');
+        assert.strictEqual(convertTopic2id('mqtt/1abc/x', false, '', 'mqtt.1'), 'mqtt.1abc.x');
+        assert.strictEqual(convertTopic2id('mqtt/1/a', false, '', 'mqtt.1'), 'a');
+    });
+    it('an ID of instance 10 keeps its namespace in the topic of instance 1', () => {
+        assert.strictEqual(convertID2topic('mqtt.10.a', null, '', 'mqtt.1', ''), 'mqtt/10/a');
+        assert.strictEqual(convertID2topic('mqtt.1.a', null, '', 'mqtt.1', ''), 'a');
+        assert.strictEqual(convertID2topic('mqtt.10.a', 'mqtt.10.*', '', 'mqtt.1', ''), 'mqtt/10/a');
+    });
+});

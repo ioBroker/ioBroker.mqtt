@@ -199,6 +199,8 @@ export default class MQTTServer {
     private serverWs: WsServer | null = null;
     private serverForWs: HttpHttpsServer | null = null;
     private readonly clients: { [clientID: string]: MqttClientConnection } = {};
+    /** Topics whose object is still being looked up or created, see checkObject() */
+    private readonly pendingObjects = new Map<MqttTopic, Promise<void>>();
     private readonly topic2id: Record<
         MqttTopic,
         {
@@ -206,9 +208,6 @@ export default class MQTTServer {
             obj: ioBroker.StateObject | null;
             id: string;
             isAck?: boolean;
-            message?:
-                | { message: string | number | boolean | Record<string, any>; isStateObject: false }
-                | { message: ioBroker.State; isStateObject: true };
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
@@ -364,7 +363,7 @@ export default class MQTTServer {
         }
 
         let tasks = 0;
-        // @KI_HINWEIS: destroy() runs while the adapter unloads; the adapter's own timers are cleared then,
+        // destroy() runs while the adapter unloads; the adapter's own timers are cleared then,
         // so this safety timeout uses the plain Node.js timer to make sure the callback is always called.
         let timeout: NodeJS.Timeout | null = null;
         if (cb) {
@@ -2003,7 +2002,25 @@ export default class MQTTServer {
         return knownId;
     }
 
-    private async checkObject(id: string, topic: MqttTopic, message?: string | null): Promise<void> {
+    /**
+     * Looks up or creates the object of a topic. Callers for the same topic at the same time share
+     * one lookup, so a message that arrives meanwhile can wait for it.
+     *
+     * @param id The state id for the topic
+     * @param topic The topic
+     * @param message The first payload, only used to choose the type of a new state
+     * @returns Resolves when topic2id[topic] is ready, rejects if the object must not be created
+     */
+    private checkObject(id: string, topic: MqttTopic, message?: string | null): Promise<void> {
+        let pending = this.pendingObjects.get(topic);
+        if (!pending) {
+            pending = this.findOrCreateObject(id, topic, message).finally(() => this.pendingObjects.delete(topic));
+            this.pendingObjects.set(topic, pending);
+        }
+        return pending;
+    }
+
+    private async findOrCreateObject(id: string, topic: MqttTopic, message?: string | null): Promise<void> {
         // Topic of a state we publish ourselves whose ID cannot be restored from it
         // ("+"/"#"/whitespace became "_") — resolve it back to the original state.
         // For a received message this already happened in `onMessage`; this call covers the
@@ -2335,38 +2352,29 @@ export default class MQTTServer {
         // to a leftover state (see `resolveTopicId`).
         id = this.resolveTopicId(topic, id);
 
-        if (!this.topic2id[topic]) {
+        if (!this.topic2id[topic] || this.topic2id[topic].processing) {
+            // A message that arrives while the object of a new topic is still being created waits for
+            // it, so the messages of a topic are written in the order they came (MQTT-4.6.0-6).
+            // Before, it was dropped and the older message was written last.
+            const pending = this.topic2id[topic]
+                ? this.pendingObjects.get(topic)
+                : this.checkObject(id, topic, message);
             try {
-                await this.checkObject(id, topic, message);
+                await pending;
             } catch {
                 return;
             }
-        } else if (this.topic2id[topic].processing) {
-            // still looking for ID
-            this.topic2id[topic].message = convertMessage(
-                topic,
-                message,
-                this.adapter,
-                this.config.parseCharCodes,
-                this.config.payloadParsing,
-            );
-            if (this.config.debug) {
-                this.adapter.log.debug(
-                    `Client [${client.id}] Server received (but in process) "${topic}" (${typeof this.topic2id[topic].message?.message}): ${JSON.stringify(this.topic2id[topic].message)}`,
-                );
+            // no object (e.g. "Do not create new objects"): the topic is ignored
+            if (!this.topic2id[topic] || this.topic2id[topic].processing) {
+                return;
             }
-            return;
         }
 
         let parsedMessage:
             | { message: string | number | boolean | Record<string, any>; isStateObject: false }
             | { message: ioBroker.State; isStateObject: true };
 
-        if (this.topic2id[topic].message) {
-            // get last received message
-            parsedMessage = this.topic2id[topic].message!;
-            delete this.topic2id[topic].message;
-        } else if (this.topic2id[topic].obj) {
+        if (this.topic2id[topic].obj) {
             parsedMessage = convertMessage(
                 topic,
                 message,
@@ -3173,7 +3181,7 @@ export default class MQTTServer {
                     pos = client._messages.findIndex(e => e.cmd === 'pubrel' && e.messageId === packet.messageId);
                 }
                 if (pos !== -1) {
-                    // @KI_HINWEIS: taken out of the queue before the await. receivedTopic() waits for the
+                    // Taken out of the queue before the await. receivedTopic() waits for the
                     // database, meanwhile another PUBREL can change the queue and `pos` would point to a
                     // different message (one message delivered twice, another one kept forever).
                     const [message] = client._messages.splice(pos, 1);

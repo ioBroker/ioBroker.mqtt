@@ -171,11 +171,13 @@ class MQTT extends Adapter {
                     continue;
                 }
                 if (part.includes('#')) {
+                    // an ioBroker ID never contains "/", so "mqtt/0/#" has to become "mqtt.0.*" to match anything
+                    const converted = part.replace(/\//g, '.').replace(/#/g, '*');
                     this.config.type !== 'client' &&
                         this.log.warn(
-                            `Used MQTT notation for ioBroker in pattern "${part}": use "${part.replace(/#/g, '*')} notation`,
+                            `Used MQTT notation for ioBroker in pattern "${part}": use "${converted}" notation`,
                         );
-                    part = part.replace(/#/g, '*');
+                    part = converted;
                 }
                 await this.subscribeForeignStatesAsync(part);
                 await this.readStatesForPattern(part);
@@ -266,7 +268,9 @@ class MQTT extends Adapter {
 
         switch (obj.command) {
             case 'sendMessage2Client':
-                if (this.server) {
+                if (typeof obj.message?.topic !== 'string' || !obj.message.topic) {
+                    this.answerInvalidMessage(obj, '{ topic, message }');
+                } else if (this.server) {
                     this.log.debug(
                         `Sending message from server to clients via topic ${obj.message.topic}: ${obj.message.message} ...`,
                     );
@@ -308,7 +312,9 @@ class MQTT extends Adapter {
                 break;
 
             case 'sendState2Client':
-                if (this.server) {
+                if (typeof obj.message?.id !== 'string' || !obj.message.id) {
+                    this.answerInvalidMessage(obj, '{ id, state }');
+                } else if (this.server) {
                     this.log.debug(
                         `Sending message from server to clients ${obj.message.id}: ${obj.message.state} ...`,
                     );
@@ -350,6 +356,21 @@ class MQTT extends Adapter {
             }
         }
     };
+
+    /**
+     * Answers a sendTo whose message lacks the topic or ID. Before, such a message threw a TypeError
+     * in the message handler.
+     *
+     * @param obj The received message
+     * @param expected What the message has to look like, for the log and the answer
+     */
+    answerInvalidMessage(obj: ioBroker.Message, expected: string): void {
+        const error = `sendTo "${obj.command}" needs a message like ${expected}`;
+        this.log.warn(error);
+        if (obj.callback) {
+            this.sendTo(obj.from, obj.command, { error }, obj.callback);
+        }
+    }
 
     /**
      * Tries to connect to the broker with the settings from the admin UI and answers with
