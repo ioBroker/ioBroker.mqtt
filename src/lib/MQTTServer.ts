@@ -110,6 +110,8 @@ type MqttClientConnection = MqttConnection & {
     _assignedClientId?: boolean;
     _messages: MqttMessage[];
     _sendOnStart?: ioBroker.Timeout | null;
+    /** The periodic run of "republishInterval" is still sending to this client (#371) */
+    _republishing?: boolean;
     _resendonStart?: ioBroker.Timeout | null;
     __secret?: string;
     _will: {
@@ -251,6 +253,8 @@ export default class MQTTServer {
         [clientId: string]: PersistentSession;
     } = {};
     private resendTimer: ioBroker.Interval | undefined | null = null;
+    /** Sends all states again every "republishInterval" seconds (#371) */
+    private republishTimer: ioBroker.Interval | undefined | null = null;
     /** Checks once per second all connections for the keep alive and for a missing CONNECT */
     private idleTimer: ioBroker.Interval | undefined | null = null;
     /** Every open connection, also those that did not send a CONNECT yet */
@@ -340,6 +344,10 @@ export default class MQTTServer {
         if (this.resendTimer) {
             this.adapter.clearInterval(this.resendTimer);
             this.resendTimer = null;
+        }
+        if (this.republishTimer) {
+            this.adapter.clearInterval(this.republishTimer);
+            this.republishTimer = null;
         }
         if (this.idleTimer) {
             this.adapter.clearInterval(this.idleTimer);
@@ -1746,7 +1754,7 @@ export default class MQTTServer {
             });
     }
 
-    private sendStates2Client(client: MqttClientConnection, list: string[]): void {
+    private sendStates2Client(client: MqttClientConnection, list: string[], done?: () => void): void {
         if (list?.length) {
             const id = list.shift() || '';
             this.sendState2Client(
@@ -1756,12 +1764,30 @@ export default class MQTTServer {
                 // the value the broker has: the QoS of the subscription
                 undefined,
                 !this.config.noRetain,
-                () => this.adapter.setTimeout(() => this.sendStates2Client(client, list), this.config.sendInterval),
+                () =>
+                    this.adapter.setTimeout(() => this.sendStates2Client(client, list, done), this.config.sendInterval),
                 // these are the values the broker already had, not live forwards
                 'retained',
             );
         } else {
-            //return;
+            done?.();
+        }
+    }
+
+    /**
+     * Sends every connected client the values of its subscriptions again, even if they did not
+     * change, every "republishInterval" seconds (#371). They go out like the values sent on connect:
+     * "Do not replay topics" and "Only retained values" apply, so a command is not executed again.
+     * A client still busy with the previous run, or waiting for the values sent on connect, is
+     * skipped this time.
+     */
+    private republishAll(): void {
+        for (const client of Object.values(this.clients)) {
+            if (!client || client._sendOnStart || client._republishing) {
+                continue;
+            }
+            client._republishing = true;
+            this.sendStates2Client(client, Object.keys(this.states), () => (client._republishing = false));
         }
     }
 
@@ -3921,6 +3947,11 @@ export default class MQTTServer {
 
         this.idleTimer = this.adapter.setInterval(() => this.checkIdle(), 1000);
         this.resendTimer = this.adapter.setInterval(() => this.checkResends(), this.config.retransmitInterval || 2000);
+
+        const republishInterval = Number(this.config.republishInterval) || 0;
+        if (republishInterval > 0) {
+            this.republishTimer = this.adapter.setInterval(() => this.republishAll(), republishInterval * 1000);
+        }
 
         // remove the objects of clients that did not connect for a while: now and once a day
         if (!this.config.doNotCreateClientObjects && this.config.removeClientsAfterDays > 0) {

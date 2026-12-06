@@ -4559,3 +4559,55 @@ describe('MQTT server: QoS of forwarded messages (#715)', function () {
         assert.deepStrictEqual(again.got, []);
     });
 });
+
+describe('MQTT server: send all states again periodically (#371)', function () {
+    const mqtt = require('mqtt');
+    this.timeout(10000);
+    let server: any;
+    let client: any;
+
+    const wait = (ms: number): Promise<void> => new Promise<void>(resolve => setTimeout(resolve, ms));
+
+    after(done => {
+        client?.end(true);
+        server ? server.destroy(done) : done();
+    });
+
+    it('sends the values of the subscriptions again, but not the "Do not replay topics"', async () => {
+        const suitePort = ++port;
+        const config: Record<string, any> = {
+            port: suitePort,
+            defaultQoS: 0,
+            onchange: true,
+            republishInterval: 1,
+            noReplayTopics: 'rp.command',
+        };
+        const adapter = new Adapter(config);
+        const states: Record<string, any> = {};
+        server = new Server(adapter, states);
+        await wait(300);
+        for (const name of ['value', 'command']) {
+            const id = `mqtt.0.rp.${name}`;
+            await adapter.setForeignObjectAsync(id, {
+                _id: id,
+                type: 'state',
+                common: { name: id, type: 'number', role: 'value', read: true, write: true },
+                native: {},
+            });
+            states[id] = { val: 5, ack: true };
+        }
+
+        client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, { clientId: 'republish', reconnectPeriod: 0 });
+        const seen: string[] = [];
+        client.on('message', (topic: string) => seen.push(topic));
+        await new Promise(resolve => client.on('connect', resolve));
+        await client.subscribeAsync('rp/#', { qos: 0 });
+        await wait(2600);
+
+        assert.ok(
+            seen.filter(topic => topic === 'rp/value').length >= 2,
+            `the value must come again every second: ${JSON.stringify(seen)}`,
+        );
+        assert.ok(!seen.includes('rp/command'), 'a "Do not replay topic" is not sent again');
+    });
+});

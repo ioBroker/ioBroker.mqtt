@@ -104,6 +104,10 @@ export default class MQTTClient {
     private lastLoggedError = '';
     /** Set by destroy(): errors of the connection that is just being closed are not reported as errors */
     private stopping = false;
+    /** Publishes all states again every "republishInterval" seconds (#371) */
+    private republishTimer: ioBroker.Interval | undefined | null = null;
+    /** The current run of publishAllStates(); a newer run replaces it */
+    private publishRun: { periodic: boolean; progress: number; done?: boolean } | null = null;
     /** After the broker refused the login, the next attempt comes not earlier than this (in ms) */
     private authErrorReconnectPeriod = 60_000;
     private readonly verifiedObjects = {};
@@ -158,10 +162,19 @@ export default class MQTTClient {
         // start of the instance and was never removed. Errors of the MQTT connection arrive at
         // client.on('error'); everything else is handled by js-controller / adapter-core.
         this.init();
+
+        const republishInterval = (Number(this.config.republishInterval) || 0) * 1000;
+        if (republishInterval > 0) {
+            this.republishTimer = this.adapter.setInterval(() => this.publishAll(republishInterval), republishInterval);
+        }
     }
 
     public destroy(): void {
         this.stopping = true;
+        if (this.republishTimer) {
+            this.adapter.clearInterval(this.republishTimer);
+            this.republishTimer = null;
+        }
         if (this.client) {
             this.client.end();
             this.client = null;
@@ -539,9 +552,51 @@ export default class MQTTClient {
         }
     }
 
-    private publishAllStates(toPublish: string[]): void {
+    /**
+     * Publishes all states of the "publish" mask: on connect with "Publish all states at start", and
+     * every "republishInterval" seconds even if they did not change (#371).
+     *
+     * A periodic run is skipped while the broker is not connected (the messages would pile up) and
+     * while the previous run still makes progress. A run that made no progress for a whole interval
+     * hangs (e.g. the broker does not confirm a QoS 1 message) and is replaced by the new one.
+     *
+     * @param interval the interval of the periodic run in ms, 0 for the run on connect
+     */
+    private publishAll(interval: number): void {
+        const periodic = interval > 0;
+        if (periodic) {
+            const previous = this.publishRun;
+            if (!this.client?.connected || (previous && !previous.done && Date.now() - previous.progress < interval)) {
+                return;
+            }
+        }
+        const toPublish: string[] = [];
+        Object.keys(this.states).forEach(id => {
+            if (!messageboxRegex.test(id) && !isIgnoredTopic(id, this.ignoredTopicsRegexes)) {
+                if (!periodic) {
+                    this.adapter.log.debug(`Publishing state ${id}`);
+                }
+                toPublish.push(id);
+            }
+        });
+        const run = { periodic, progress: Date.now() };
+        this.publishRun = run;
+        this.publishAllStates(toPublish, run);
+    }
+
+    private publishAllStates(toPublish: string[], run: { periodic: boolean; progress: number; done?: boolean }): void {
+        if (run !== this.publishRun) {
+            // replaced by a newer run
+            return;
+        }
+        run.progress = Date.now();
         if (!toPublish?.length) {
-            this.adapter.log.info('All states published');
+            run.done = true;
+            if (run.periodic) {
+                this.adapter.log.debug('All states published again');
+            } else {
+                this.adapter.log.info('All states published');
+            }
             return;
         }
 
@@ -562,7 +617,7 @@ export default class MQTTClient {
                     // object stopped "Publish all states on start" for all following states
                     this.adapter.log.warn(`Cannot resolve topic name for ID: "${id}" (object not found)`);
                     toPublish.shift();
-                    setImmediate(() => this.publishAllStates(toPublish));
+                    setImmediate(() => this.publishAllStates(toPublish, run));
                     return;
                 } else if (!obj.native || !obj.native.topic) {
                     _topic = convertID2topic(
@@ -579,7 +634,7 @@ export default class MQTTClient {
                 this.id2topic[obj._id] = _topic;
                 this.topic2id[_topic] = this.topic2id[_topic] || { obj, id: obj._id };
 
-                setImmediate(() => this.publishAllStates(toPublish));
+                setImmediate(() => this.publishAllStates(toPublish, run));
             });
             return;
         }
@@ -588,7 +643,7 @@ export default class MQTTClient {
         // Binary state: publish the raw bytes read back from the file storage
         if (this.topic2id[this.id2topic[id]]?.obj?.native?.binary) {
             void this.publishBinaryFromFile(this.id2topic[id]).finally(() =>
-                setImmediate(() => this.publishAllStates(toPublish)),
+                setImmediate(() => this.publishAllStates(toPublish, run)),
             );
             return;
         }
@@ -602,7 +657,7 @@ export default class MQTTClient {
                     if (err) {
                         this.adapter.log.error(`client.publish /set: ${err}`);
                     }
-                    setImmediate(() => this.publishAllStates(toPublish));
+                    setImmediate(() => this.publishAllStates(toPublish, run));
                 },
             );
         } else {
@@ -613,11 +668,11 @@ export default class MQTTClient {
                     { qos: this.config.defaultQoS, retain: this.config.retain },
                     err => {
                         err && this.adapter.log.error(`client.publish AllStates: ${err}`);
-                        setImmediate(() => this.publishAllStates(toPublish));
+                        setImmediate(() => this.publishAllStates(toPublish, run));
                     },
                 );
             } else {
-                setImmediate(() => this.publishAllStates(toPublish));
+                setImmediate(() => this.publishAllStates(toPublish, run));
             }
         }
     }
@@ -1265,14 +1320,7 @@ export default class MQTTClient {
             }
 
             if (this.config.publishAllOnStart) {
-                const toPublish: string[] = [];
-                Object.keys(this.states).forEach(id => {
-                    if (!messageboxRegex.test(id) && !isIgnoredTopic(id, this.ignoredTopicsRegexes)) {
-                        this.adapter.log.debug(`Publishing state ${id}`);
-                        toPublish.push(id);
-                    }
-                });
-                this.publishAllStates(toPublish);
+                this.publishAll(0);
             }
         });
 
