@@ -108,5 +108,6 @@
     "Keep alive (seconds)": "保活时间（秒）",
     "How often the connection to the broker is checked. A lost connection is noticed after about 1.5 times this time.": "检查与代理连接的频率。连接丢失后大约在此时间的 1.5 倍后被发现。",
     "Do not subscribe": "不订阅",
-    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "仅向代理发送 ioBroker 状态，不接收任何内容。模式字段为空时订阅所有主题。"
+    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "仅向代理发送 ioBroker 状态，不接收任何内容。模式字段为空时订阅所有主题。",
+    "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "客户端模式：此客户端的证书及其私钥，仅在代理要求客户端证书时需要（例如 mosquitto 设置了 \"require_certificate true\"）。链式证书会一并发送。否则请留空。"
 }

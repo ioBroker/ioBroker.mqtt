@@ -12,6 +12,7 @@ import {
     topic2filename,
     isEchoOfReceived,
     findIdForTopic,
+    clientCertificateOptions,
 } from './common';
 import type { MqttAdapterConfig, MqttTopic } from './types';
 
@@ -57,6 +58,18 @@ const CERTIFICATE_ERRORS = [
 const CERTIFICATE_HINT =
     'The certificate of the broker is not trusted. For a self-signed certificate enter its root certificate ' +
     '("Use Self-Signed-Certificate") or switch off "Reject unauthorized servers" in the instance settings.';
+
+/** Errors of Node.js when the broker refuses the certificate of this client, or wants one (#202) */
+const CLIENT_CERTIFICATE_ERRORS = [
+    'ERR_SSL_TLSV13_ALERT_CERTIFICATE_REQUIRED',
+    'ERR_SSL_SSLV3_ALERT_BAD_CERTIFICATE',
+    'ERR_SSL_SSLV3_ALERT_CERTIFICATE_UNKNOWN',
+    'ERR_SSL_TLSV1_ALERT_UNKNOWN_CA',
+];
+
+const CLIENT_CERTIFICATE_HINT =
+    'The broker requires a client certificate or refused the one of this client. Select the certificate ' +
+    'of this client and its private key ("Public certificate", "Private certificate") in the instance settings.';
 
 export default class MQTTClient {
     private client: MqttClient | null = null;
@@ -173,7 +186,13 @@ export default class MQTTClient {
             return;
         }
         this.lastLoggedError = text;
-        this.adapter.log.error(CERTIFICATE_ERRORS.includes(String(err.code)) ? `${text}. ${CERTIFICATE_HINT}` : text);
+        const code = String(err.code);
+        const hint = CERTIFICATE_ERRORS.includes(code)
+            ? CERTIFICATE_HINT
+            : CLIENT_CERTIFICATE_ERRORS.includes(code)
+              ? CLIENT_CERTIFICATE_HINT
+              : '';
+        this.adapter.log.error(hint ? `${text}. ${hint}` : text);
     }
 
     /** Drops the current connection and builds a new one, e.g. with a lowered protocol version. */
@@ -669,6 +688,14 @@ export default class MQTTClient {
                         `Could not read root certificate from: ${rootCertPath}. Error: ${(err as Error).message}`,
                     );
                 }
+            }
+
+            // The certificate of this client, for a broker that asks for one (#202)
+            const clientCertificate = this.config.ssl ? clientCertificateOptions(this.config.certificates) : undefined;
+            if (clientCertificate) {
+                opts.cert = clientCertificate.cert;
+                opts.key = clientCertificate.key;
+                this.adapter.log.debug(`Using the client certificate "${this.config.certPublic}"`);
             }
 
             if (this.config.user) {

@@ -108,5 +108,6 @@
     "Keep alive (seconds)": "Keep alive (segundos)",
     "How often the connection to the broker is checked. A lost connection is noticed after about 1.5 times this time.": "Com que frequência a ligação ao broker é verificada. Uma ligação perdida é detetada após cerca de 1,5 vezes este tempo.",
     "Do not subscribe": "Não subscrever",
-    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Apenas enviar estados do ioBroker para o broker e não receber nada. Um campo de padrões vazio subscreve todos os tópicos."
+    "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Apenas enviar estados do ioBroker para o broker e não receber nada. Um campo de padrões vazio subscreve todos os tópicos.",
+    "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Modo cliente: o certificado deste cliente e a sua chave privada, necessários apenas se o broker exigir um certificado de cliente (por exemplo, mosquitto com \"require_certificate true\"). Um certificado encadeado é enviado junto. Caso contrário, deixe-os vazios."
 }

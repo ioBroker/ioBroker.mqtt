@@ -721,3 +721,141 @@ describe('MQTT client: subscription QoS, publish on start, MQTT 5 session', func
         assert.strictEqual(after, before);
     });
 });
+
+// A broker that requires a client certificate (mosquitto "require_certificate true"): the client
+// presents the certificate selected in the instance settings, and without one the broker refuses it
+// and the log says which setting helps (#202)
+describe('MQTT client: client certificate (#202)', function () {
+    const tls = require('node:tls');
+    const { execFileSync } = require('node:child_process');
+    const { mkdtempSync, readFileSync, rmSync } = require('node:fs');
+    const { join } = require('node:path');
+    const { tmpdir } = require('node:os');
+    const Connection = require('../build/lib/MqttConnection').default;
+    this.timeout(15000);
+
+    let certDir = '';
+    let broker: any;
+    let brokerPort: number;
+    let clientCert = '';
+    let clientKey = '';
+    const peers: string[] = [];
+    let client: any;
+
+    /**
+     * Creates a self-signed certificate with openssl.
+     *
+     * @param name file name and common name
+     * @returns certificate and key in PEM
+     */
+    function selfSigned(name: string): { cert: string; key: string } {
+        execFileSync(
+            'openssl',
+            [
+                'req',
+                '-x509',
+                '-newkey',
+                'ec',
+                '-pkeyopt',
+                'ec_paramgen_curve:prime256v1',
+                '-nodes',
+                '-days',
+                '1',
+                '-subj',
+                `/CN=${name}`,
+                '-keyout',
+                join(certDir, `${name}.key`),
+                '-out',
+                join(certDir, `${name}.pem`),
+            ],
+            { stdio: 'ignore' },
+        );
+        return {
+            cert: readFileSync(join(certDir, `${name}.pem`), 'utf8'),
+            key: readFileSync(join(certDir, `${name}.key`), 'utf8'),
+        };
+    }
+
+    before(function (done) {
+        let server: { cert: string; key: string };
+        try {
+            certDir = mkdtempSync(join(tmpdir(), 'mqtt-client-cert-'));
+            server = selfSigned('localhost');
+            ({ cert: clientCert, key: clientKey } = selfSigned('iobroker-client'));
+        } catch {
+            this.skip();
+        }
+        brokerPort = ++port;
+        // trusts only the certificate of the client and refuses connections without one
+        broker = tls.createServer(
+            { cert: server!.cert, key: server!.key, ca: [clientCert], requestCert: true, rejectUnauthorized: true },
+            (socket: any) => {
+                peers.push(socket.getPeerCertificate()?.subject?.CN);
+                socket.on('error', () => {});
+                const connection = new Connection(socket);
+                connection.on('error', () => {});
+                connection.on('connect', () => connection.connack({ returnCode: 0 }));
+                connection.on('subscribe', (packet: any) =>
+                    connection.suback({ messageId: packet.messageId, granted: packet.subscriptions.map(() => 0) }),
+                );
+                connection.on('pingreq', () => connection.pingresp());
+            },
+        );
+        broker.on('tlsClientError', () => {});
+        broker.listen(brokerPort, '127.0.0.1', () => done());
+    });
+
+    afterEach(() => {
+        client?.destroy();
+        client = null;
+    });
+
+    after(done => {
+        if (certDir) {
+            rmSync(certDir, { recursive: true, force: true });
+        }
+        broker ? broker.close(() => done()) : done();
+    });
+
+    it('presents the selected client certificate to the broker', async () => {
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'certClient',
+            ssl: true,
+            // the broker has a self-signed certificate
+            rejectUnauthorized: false,
+            certPublic: 'iobroker-client',
+            certificates: { cert: clientCert, key: clientKey },
+        });
+        client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        assert.strictEqual((await adapter.getStateAsync('info.connection'))?.val, true);
+        assert.ok(
+            peers.includes('iobroker-client'),
+            `the broker must see the client certificate: ${JSON.stringify(peers)}`,
+        );
+    });
+
+    it('without client certificate the broker refuses it and the log names the setting', async () => {
+        const errors: string[] = [];
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'noCertClient',
+            ssl: true,
+            rejectUnauthorized: false,
+            reconnectPeriod: 60,
+        });
+        adapter.log.error = (text: string): void => {
+            errors.push(text);
+        };
+        client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        assert.notStrictEqual((await adapter.getStateAsync('info.connection'))?.val, true);
+        assert.ok(
+            errors.some(text => text.includes('client certificate')),
+            `the error must name the client certificate: ${JSON.stringify(errors)}`,
+        );
+    });
+});
