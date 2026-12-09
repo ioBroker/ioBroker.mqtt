@@ -1983,11 +1983,12 @@ export default class MQTTServer {
 
             obj.native ||= {};
             obj.native.topic = topic;
-            try {
-                await this.adapter.setForeignObject(id, obj);
-            } catch (e) {
-                this.adapter.log.error(`Could not update object "${id}": ${(e as Error).message}`);
-            }
+            // Not awaited: the messages of a client are handled side by side, so a message that waited
+            // here was overtaken by the next one of the topic, which then was written and forwarded
+            // first (MQTT-4.6.0-6). The object write is sent before the state write anyway.
+            this.adapter
+                .setForeignObjectAsync(id, obj)
+                .catch(e => this.adapter.log.error(`Could not update object "${id}": ${(e as Error).message}`));
         }
 
         if (this.config.debug) {
@@ -2018,22 +2019,23 @@ export default class MQTTServer {
                 this.adapter.log.info(
                     `Server: Changed type of "${this.topic2id[topic].id}" from "${this.topic2id[topic].obj.common.type}" to "mixed"`,
                 );
-                try {
-                    await this.adapter.extendObject(this.topic2id[topic].id, { common: { type: 'mixed' } });
-                } catch (err) {
-                    this.adapter.log.warn(
-                        `Error while updating object "${this.topic2id[topic].id}" for Server: ${err as Error}`,
-                    );
-                }
+                // Not awaited, see above: the cached type is set first, so the next message sees it
+                const objId = this.topic2id[topic].id;
                 this.topic2id[topic].obj.common.type = 'mixed';
+                this.adapter
+                    .extendObjectAsync(objId, { common: { type: 'mixed' } })
+                    .catch(err =>
+                        this.adapter.log.warn(`Error while updating object "${objId}" for Server: ${err as Error}`),
+                    );
             }
+            // Before the write: the type check above takes the previous value from here, and the next
+            // message of the topic may be handled before this write resolved
+            this.states[id] = value;
             try {
                 await this.adapter.setForeignStateAsync(id, value);
             } catch {
                 // ignore
             }
-
-            this.states[id] = value;
         } else {
             this.states[id] = { val: null, ack: isAck } as ioBroker.State;
         }

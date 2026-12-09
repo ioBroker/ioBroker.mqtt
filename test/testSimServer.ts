@@ -4318,6 +4318,58 @@ describe('MQTT server: messages to a new topic', function () {
         assert.deepStrictEqual(written, ['a', 'b', 'c', 'd']);
         assert.strictEqual(states['mqtt.0.order.new'].val, 'd');
     });
+
+    for (const known of [false, true]) {
+        it(`a value that changes the type does not overtake the next one (${known ? 'known' : 'new'} topic)`, async () => {
+            const serverPort = ++port;
+            const adapter = new Adapter({ port: serverPort, defaultQoS: 0, onchange: true });
+            const written: unknown[] = [];
+            const setState = adapter.setForeignStateAsync.bind(adapter);
+            adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+                if (id === 'mqtt.0.stype.new') {
+                    written.push(typeof state === 'object' && state !== null ? state.val : state);
+                }
+                return (setState as any)(id, state, ...rest);
+            }) as typeof adapter.setForeignStateAsync;
+            const states: Record<string, any> = {};
+            const server = new Server(adapter, states);
+            await new Promise(resolve => setTimeout(resolve, 200));
+
+            const received: string[] = [];
+            const subscriber = mqtt.connect(`mqtt://127.0.0.1:${serverPort}`, {
+                clientId: `stypeSub${serverPort}`,
+                reconnectPeriod: 0,
+            });
+            await new Promise(resolve => subscriber.on('connect', resolve));
+            subscriber.on('message', (_topic: string, payload: Buffer) => received.push(payload.toString()));
+            await new Promise(resolve => subscriber.subscribe('stype/#', { qos: 0 }, resolve));
+
+            const publisher = mqtt.connect(`mqtt://127.0.0.1:${serverPort}`, {
+                clientId: `stypePub${serverPort}`,
+                reconnectPeriod: 0,
+            });
+            await new Promise(resolve => publisher.on('connect', resolve));
+            if (known) {
+                // the object exists with type number and has a value
+                publisher.publish('stype/new', '1', { qos: 0 });
+                await new Promise(resolve => setTimeout(resolve, 300));
+            }
+            // "x" changes the type to mixed while "2" waits behind it
+            for (const value of known ? ['x', '2'] : ['1', 'x', '2']) {
+                publisher.publish('stype/new', value, { qos: 0 });
+            }
+            await new Promise(resolve => setTimeout(resolve, 800));
+
+            const obj = await adapter.getForeignObjectAsync('mqtt.0.stype.new');
+            publisher.end(true);
+            subscriber.end(true);
+            await new Promise(resolve => server.destroy(resolve));
+            assert.deepStrictEqual(written, [1, 'x', 2], 'before, "2" was written before "x"');
+            assert.deepStrictEqual(received, ['1', 'x', '2'], 'before, "2" was forwarded before "x"');
+            assert.strictEqual(states['mqtt.0.stype.new'].val, 2);
+            assert.strictEqual(obj?.common.type, 'mixed');
+        });
+    }
 });
 
 describe('MQTT server: QoS of forwarded messages (#715)', function () {
