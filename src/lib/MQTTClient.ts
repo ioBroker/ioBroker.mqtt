@@ -61,6 +61,9 @@ const CERTIFICATE_ERRORS = [
     'ERR_TLS_CERT_ALTNAME_INVALID',
 ];
 
+/** Messages per topic kept while its object is created, see the "message" handler */
+const MAX_QUEUED_PER_TOPIC = 100;
+
 const CERTIFICATE_HINT =
     'The certificate of the broker is not trusted. For a self-signed certificate enter its root certificate ' +
     '("Use Self-Signed-Certificate") or switch off "Reject unauthorized servers" in the instance settings.';
@@ -89,6 +92,10 @@ export default class MQTTClient {
             message?:
                 | { message: string | number | boolean | Record<string, any>; isStateObject: false }
                 | { message: ioBroker.State; isStateObject: true };
+            /** Messages that arrived while the object of the topic was created */
+            queued?: { topic: MqttTopic; message: Buffer }[];
+            /** The topic gets no object (e.g. "Do not create new objects"), its messages are dropped */
+            ignored?: boolean;
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
@@ -97,6 +104,7 @@ export default class MQTTClient {
     private readonly resolvedTopics: Record<MqttTopic, true> = {};
     // Topics ignored for their length, so the warning comes once per topic and not with every value
     private readonly tooLongTopics: Record<MqttTopic, true> = {};
+    private readonly queueFullLogged: Record<MqttTopic, true> = {};
     // Loop protection (#414): values written to a state because they were received from the broker,
     // keyed by state id, together with the time they were received. Used to suppress echoing them back.
     private readonly lastReceived: Record<string, { val: string; ts: number }[]> = {};
@@ -744,6 +752,16 @@ export default class MQTTClient {
     }
 
     /**
+     * Marks a topic whose messages are dropped because it gets no object.
+     *
+     * @param topic The topic
+     */
+    private ignoreTopic(topic: MqttTopic): void {
+        this.topic2id[topic].ignored = true;
+        delete this.topic2id[topic].queued;
+    }
+
+    /**
      * QoS for subscriptions: the configured default QoS (0, 1 or 2), 0 if it is not set or invalid.
      */
     private subscribeQos(): 0 | 1 | 2 {
@@ -926,10 +944,11 @@ export default class MQTTClient {
         }
 
         // topic from MQTT broker received
-        this.client.on('message', async (topic: MqttTopic, message: Buffer): Promise<void> => {
+        const onMessage = async (topic: MqttTopic, message: Buffer): Promise<void> => {
             if (!topic) {
                 return;
             }
+            const receivedTopic = topic;
 
             let isAck = true;
 
@@ -982,28 +1001,11 @@ export default class MQTTClient {
                 // null indicates that it is processing now
                 this.topic2id[topic] = { id: '', isAck, obj: null, processing: true };
 
-                // Create an object if not exists
-                let obj: ioBroker.Object | undefined | null = null;
                 try {
-                    obj = await this.adapter.getObjectAsync(id);
-                } catch {
-                    // ignore
-                }
-
-                if (
-                    obj &&
-                    obj._id?.startsWith(`${this.adapter.namespace}.`) &&
-                    obj.type === 'folder' &&
-                    obj.native?.autocreated === 'by automatic ensure logic'
-                ) {
-                    // ignore a default created object because we now have a more defined one
-                    obj = null;
-                }
-                let typeWasUndefined = false;
-
-                if (!obj) {
+                    // Create an object if not exists
+                    let obj: ioBroker.Object | undefined | null = null;
                     try {
-                        obj = await this.adapter.getForeignObjectAsync(id);
+                        obj = await this.adapter.getObjectAsync(id);
                     } catch {
                         // ignore
                     }
@@ -1017,204 +1019,254 @@ export default class MQTTClient {
                         // ignore a default created object because we now have a more defined one
                         obj = null;
                     }
+                    let typeWasUndefined = false;
 
                     if (!obj) {
-                        id = `${this.adapter.namespace}.${id}`;
-
-                        if (this.config.ignoreNewObjects) {
-                            this.adapter.log.info(`Object ${id} ignored and not created`);
-                            return;
+                        try {
+                            obj = await this.adapter.getForeignObjectAsync(id);
+                        } catch {
+                            // ignore
                         }
 
-                        // create state
-                        obj = {
-                            _id: id,
-                            common: {
-                                name: topic,
-                                write: true,
-                                read: true,
-                                role: 'state',
-                                desc: 'mqtt client variable',
-                                type: 'mixed',
-                            },
-                            native: {
-                                topic: topic,
-                            },
-                            type: 'state',
-                        };
-                        typeWasUndefined = true;
+                        if (
+                            obj &&
+                            obj._id?.startsWith(`${this.adapter.namespace}.`) &&
+                            obj.type === 'folder' &&
+                            obj.native?.autocreated === 'by automatic ensure logic'
+                        ) {
+                            // ignore a default created object because we now have a more defined one
+                            obj = null;
+                        }
+
+                        if (!obj) {
+                            id = `${this.adapter.namespace}.${id}`;
+
+                            if (this.config.ignoreNewObjects) {
+                                this.adapter.log.info(`Object ${id} ignored and not created`);
+                                this.ignoreTopic(topic);
+                                return;
+                            }
+
+                            // create state
+                            obj = {
+                                _id: id,
+                                common: {
+                                    name: topic,
+                                    write: true,
+                                    read: true,
+                                    role: 'state',
+                                    desc: 'mqtt client variable',
+                                    type: 'mixed',
+                                },
+                                native: {
+                                    topic: topic,
+                                },
+                                type: 'state',
+                            };
+                            typeWasUndefined = true;
+                        }
                     }
-                }
-                const stateObj: ioBroker.StateObject = obj as ioBroker.StateObject;
+                    const stateObj: ioBroker.StateObject = obj as ioBroker.StateObject;
 
-                if (stateObj._id === `${this.adapter.namespace}.info.connection`) {
-                    this.adapter.log.debug(
-                        `Ignore State update for ${stateObj._id} because this.adapter internal state.`,
-                    );
-                    return;
-                }
-
-                // expand an old version of objects
-                if (stateObj.common?.type && this.namespaceRegEx.test(stateObj._id) && !stateObj.native?.topic) {
-                    stateObj.native ||= {};
-                    stateObj.native.topic = topic;
-                    await this.adapter.setForeignObject(stateObj._id, stateObj);
-                }
-
-                stateObj.common ||= {} as ioBroker.StateCommon;
-
-                // @ts-expect-error file is deprecated but could happen
-                if (stateObj.common.type === 'file') {
-                    this.adapter.log.warn('"file" type is deprecated. Please use "mixed" or "string" instead.');
-                    return;
-                }
-                const parsedMessage = convertMessage(
-                    topic,
-                    message,
-                    this.adapter,
-                    this.config.parseCharCodes,
-                    this.config.payloadParsing,
-                );
-
-                this.topic2id[topic].message = parsedMessage;
-
-                // Derive the datapoint type. For an ioBroker state object use the type of
-                // its `val` (a `val` of null is indeterminate → 'mixed'); a JSON string that
-                // is not a valid ioBroker state object → 'mixed'.
-                let messageType = typeof parsedMessage.message;
-                let stateType: ioBroker.CommonType = Array.isArray(parsedMessage.message)
-                    ? 'array'
-                    : messageType === 'string' ||
-                        messageType === 'number' ||
-                        messageType === 'boolean' ||
-                        messageType === 'object'
-                      ? messageType
-                      : 'mixed';
-                if (parsedMessage.isStateObject) {
-                    if (parsedMessage.message.val === null) {
-                        // val is null: type cannot be determined, use 'mixed'
-                        stateType = 'mixed';
-                    } else {
-                        messageType = typeof parsedMessage.message.val;
-                        stateType = Array.isArray(parsedMessage.message.val)
-                            ? 'array'
-                            : messageType === 'string' ||
-                                messageType === 'number' ||
-                                messageType === 'boolean' ||
-                                messageType === 'object'
-                              ? messageType
-                              : 'mixed';
+                    if (stateObj._id === `${this.adapter.namespace}.info.connection`) {
+                        this.adapter.log.debug(
+                            `Ignore State update for ${stateObj._id} because this.adapter internal state.`,
+                        );
+                        this.ignoreTopic(topic);
+                        return;
                     }
-                } else if (typeof parsedMessage.message === 'string' && parsedMessage.message[0] === '{') {
-                    // JSON payload that is not a valid ioBroker state object (non-state properties)
-                    stateType = 'mixed';
-                }
 
-                if (typeWasUndefined) {
-                    stateObj.common.type = stateType;
-                    this.adapter.log.debug(`Create object for topic: ${topic}[ID: ${stateObj._id}]`);
-                    await this.adapter.setForeignObject(stateObj._id, stateObj);
-                } else {
                     // expand an old version of objects
-                    if (
-                        this.namespaceRegEx.test(stateObj._id) &&
-                        (!stateObj.native?.topic ||
-                            (stateObj.common &&
-                                stateObj.common.type !== 'mixed' &&
-                                stateObj.common.type !== messageType))
-                    ) {
-                        if (stateObj.common && stateObj.common.type !== 'mixed' && stateObj.common.type !== stateType) {
-                            // mqtt topics could change types, but log it to communicate to the user if a type is frequently fluctuating
-                            this.adapter.log.info(
-                                `Client: Changed type of "${stateObj._id}" from "${stateObj.common.type}"(${message.toString()}) to "${stateType}"(${JSON.stringify(parsedMessage.message)})`,
-                            );
-                            stateObj.common.type = stateType;
-                        }
+                    if (stateObj.common?.type && this.namespaceRegEx.test(stateObj._id) && !stateObj.native?.topic) {
                         stateObj.native ||= {};
                         stateObj.native.topic = topic;
-                        try {
-                            await this.adapter.setForeignObject(stateObj._id, stateObj);
-                        } catch (err) {
-                            this.adapter.log.error(`Could not update object "${id}": ${(err as Error).message}`);
+                        await this.adapter.setForeignObject(stateObj._id, stateObj);
+                    }
+
+                    stateObj.common ||= {} as ioBroker.StateCommon;
+
+                    // @ts-expect-error file is deprecated but could happen
+                    if (stateObj.common.type === 'file') {
+                        this.adapter.log.warn('"file" type is deprecated. Please use "mixed" or "string" instead.');
+                        this.ignoreTopic(topic);
+                        return;
+                    }
+                    const parsedMessage = convertMessage(
+                        topic,
+                        message,
+                        this.adapter,
+                        this.config.parseCharCodes,
+                        this.config.payloadParsing,
+                    );
+
+                    this.topic2id[topic].message = parsedMessage;
+
+                    // Derive the datapoint type. For an ioBroker state object use the type of
+                    // its `val` (a `val` of null is indeterminate → 'mixed'); a JSON string that
+                    // is not a valid ioBroker state object → 'mixed'.
+                    let messageType = typeof parsedMessage.message;
+                    let stateType: ioBroker.CommonType = Array.isArray(parsedMessage.message)
+                        ? 'array'
+                        : messageType === 'string' ||
+                            messageType === 'number' ||
+                            messageType === 'boolean' ||
+                            messageType === 'object'
+                          ? messageType
+                          : 'mixed';
+                    if (parsedMessage.isStateObject) {
+                        if (parsedMessage.message.val === null) {
+                            // val is null: type cannot be determined, use 'mixed'
+                            stateType = 'mixed';
+                        } else {
+                            messageType = typeof parsedMessage.message.val;
+                            stateType = Array.isArray(parsedMessage.message.val)
+                                ? 'array'
+                                : messageType === 'string' ||
+                                    messageType === 'number' ||
+                                    messageType === 'boolean' ||
+                                    messageType === 'object'
+                                  ? messageType
+                                  : 'mixed';
+                        }
+                    } else if (typeof parsedMessage.message === 'string' && parsedMessage.message[0] === '{') {
+                        // JSON payload that is not a valid ioBroker state object (non-state properties)
+                        stateType = 'mixed';
+                    }
+
+                    if (typeWasUndefined) {
+                        stateObj.common.type = stateType;
+                        this.adapter.log.debug(`Create object for topic: ${topic}[ID: ${stateObj._id}]`);
+                        await this.adapter.setForeignObject(stateObj._id, stateObj);
+                    } else {
+                        // expand an old version of objects
+                        if (
+                            this.namespaceRegEx.test(stateObj._id) &&
+                            (!stateObj.native?.topic ||
+                                (stateObj.common &&
+                                    stateObj.common.type !== 'mixed' &&
+                                    stateObj.common.type !== messageType))
+                        ) {
+                            if (
+                                stateObj.common &&
+                                stateObj.common.type !== 'mixed' &&
+                                stateObj.common.type !== stateType
+                            ) {
+                                // mqtt topics could change types, but log it to communicate to the user if a type is frequently fluctuating
+                                this.adapter.log.info(
+                                    `Client: Changed type of "${stateObj._id}" from "${stateObj.common.type}"(${message.toString()}) to "${stateType}"(${JSON.stringify(parsedMessage.message)})`,
+                                );
+                                stateObj.common.type = stateType;
+                            }
+                            stateObj.native ||= {};
+                            stateObj.native.topic = topic;
+                            try {
+                                await this.adapter.setForeignObject(stateObj._id, stateObj);
+                            } catch (err) {
+                                this.adapter.log.error(`Could not update object "${id}": ${(err as Error).message}`);
+                            }
                         }
                     }
-                }
 
-                // this is a topic from this adapter
-                // Overwrite null with the real ID
-                this.topic2id[topic].id = stateObj._id;
-                this.topic2id[topic].obj = stateObj;
-                this.id2topic[stateObj._id] = topic;
+                    // this is a topic from this adapter
+                    // Overwrite null with the real ID
+                    this.topic2id[topic].id = stateObj._id;
+                    this.topic2id[topic].obj = stateObj;
+                    this.id2topic[stateObj._id] = topic;
 
-                if (this.config.debug) {
-                    this.adapter.log.debug(
-                        `Client received "${topic}" (${typeof this.topic2id[topic].message?.message}): ${JSON.stringify(this.topic2id[topic].message)}`,
+                    if (this.config.debug) {
+                        this.adapter.log.debug(
+                            `Client received "${topic}" (${typeof this.topic2id[topic].message?.message}): ${JSON.stringify(this.topic2id[topic].message)}`,
+                        );
+                    }
+
+                    // Remember the received value so it is not published straight back (loop protection, #414).
+                    // This must happen before the state is written, the state change may arrive before the write resolved.
+                    const received = this.rememberReceived(
+                        stateObj._id,
+                        parsedMessage.isStateObject
+                            ? parsedMessage.message.val
+                            : typeof parsedMessage.message === 'object'
+                              ? JSON.stringify(parsedMessage.message)
+                              : parsedMessage.message,
                     );
-                }
 
-                // Remember the received value so it is not published straight back (loop protection, #414).
-                // This must happen before the state is written, the state change may arrive before the write resolved.
-                const received = this.rememberReceived(
-                    stateObj._id,
-                    parsedMessage.isStateObject
-                        ? parsedMessage.message.val
-                        : typeof parsedMessage.message === 'object'
-                          ? JSON.stringify(parsedMessage.message)
-                          : parsedMessage.message,
-                );
-
-                try {
-                    if (typeof parsedMessage.message === 'object') {
-                        // If there are forbidden properties, we save the message as JSON
-                        if (!parsedMessage.isStateObject) {
+                    try {
+                        if (typeof parsedMessage.message === 'object') {
+                            // If there are forbidden properties, we save the message as JSON
+                            if (!parsedMessage.isStateObject) {
+                                await this.adapter.setForeignStateAsync(stateObj._id, {
+                                    val: JSON.stringify(parsedMessage.message),
+                                    ack: this.topic2id[topic].isAck,
+                                });
+                            } else {
+                                await this.adapter.setForeignStateAsync(
+                                    stateObj._id,
+                                    JSON.stringify(parsedMessage.message),
+                                );
+                            }
+                        } else {
                             await this.adapter.setForeignStateAsync(stateObj._id, {
-                                val: JSON.stringify(parsedMessage.message),
+                                val: parsedMessage.message,
                                 ack: this.topic2id[topic].isAck,
                             });
-                        } else {
-                            await this.adapter.setForeignStateAsync(
-                                stateObj._id,
-                                JSON.stringify(parsedMessage.message),
-                            );
                         }
-                    } else {
-                        await this.adapter.setForeignStateAsync(stateObj._id, {
-                            val: parsedMessage.message,
-                            ack: this.topic2id[topic].isAck,
-                        });
+                    } catch (err) {
+                        this.forgetReceived(stateObj._id, received);
+                        this.adapter.log.warn(
+                            `Error while setting state "${this.topic2id[topic].id}" for Client: ${err as Error}`,
+                        );
+                    }
+
+                    // we do not need these values anymore
+                    if (!this.config.onchange) {
+                        delete this.topic2id[topic].message;
+                        delete this.topic2id[topic].isAck;
+                    }
+
+                    delete this.topic2id[topic].processing;
+                    const queued = this.topic2id[topic].queued;
+                    delete this.topic2id[topic].queued;
+
+                    // do not wait for the end of this function
+                    ensureObjectStructure(this.adapter, stateObj._id, this.verifiedObjects).catch(e =>
+                        this.adapter.log.error(`Cannot ensure object structure: ${e}`),
+                    );
+
+                    // The messages that arrived meanwhile, in their order. Not awaited one by one: each call
+                    // runs up to its state write before the next starts, so a message arriving now cannot
+                    // overtake them.
+                    for (const entry of queued || []) {
+                        onMessage(entry.topic, entry.message).catch(err =>
+                            this.adapter.log.error(`Cannot process the message of "${entry.topic}": ${err as Error}`),
+                        );
                     }
                 } catch (err) {
-                    this.forgetReceived(stateObj._id, received);
-                    this.adapter.log.warn(
-                        `Error while setting state "${this.topic2id[topic].id}" for Client: ${err as Error}`,
-                    );
+                    // e.g. the object could not be written: forget the topic, so the next message tries
+                    // again, and drop the messages that waited for it instead of keeping them for ever
+                    this.adapter.log.error(`Cannot create the object for topic "${topic}": ${err as Error}`);
+                    delete this.topic2id[topic];
                 }
-
-                // we do not need these values anymore
-                if (!this.config.onchange) {
-                    delete this.topic2id[topic].message;
-                    delete this.topic2id[topic].isAck;
-                }
-
-                delete this.topic2id[topic].processing;
-
-                // do not wait for the end of this function
-                ensureObjectStructure(this.adapter, stateObj._id, this.verifiedObjects).catch(e =>
-                    this.adapter.log.error(`Cannot ensure object structure: ${e}`),
-                );
             } else if (this.topic2id[topic].processing) {
-                if (this.config.debug) {
-                    this.adapter.log.debug(
-                        `Client received (but in process) "${topic}" (${typeof this.topic2id[topic].message?.message}): ${JSON.stringify(this.topic2id[topic].message)}`,
-                    );
+                // The object of this topic is still being created. The message is handled afterwards,
+                // so the messages of a topic are written in the order they came (MQTT-4.6.0-6). Before,
+                // only the last one was kept and none of them was written.
+                if (!this.topic2id[topic].ignored) {
+                    if (this.config.debug) {
+                        this.adapter.log.debug(`Client received (but in process) "${topic}"`);
+                    }
+                    const queued = (this.topic2id[topic].queued ||= []);
+                    if (queued.length >= MAX_QUEUED_PER_TOPIC) {
+                        // safety net, only reached if creating the object hangs: keep the newest ones
+                        queued.shift();
+                        if (!this.queueFullLogged[topic]) {
+                            this.queueFullLogged[topic] = true;
+                            this.adapter.log.warn(
+                                `Topic "${topic}": more than ${MAX_QUEUED_PER_TOPIC} messages wait for its object, the oldest are dropped`,
+                            );
+                        }
+                    }
+                    queued.push({ topic: receivedTopic, message });
                 }
-                this.topic2id[topic].message = convertMessage(
-                    topic,
-                    message,
-                    this.adapter,
-                    this.config.parseCharCodes,
-                    this.config.payloadParsing,
-                );
             } else {
                 if (!this.config.onchange) {
                     if (this.topic2id[topic].message) {
@@ -1310,16 +1362,17 @@ export default class MQTTClient {
                     this.adapter.log.info(
                         `Client: Changed type of "${this.topic2id[topic].id}" from "${stateObj.common.type}" to "mixed"`,
                     );
-                    try {
-                        await this.adapter.extendForeignObjectAsync(this.topic2id[topic].id, {
-                            common: { type: 'mixed' },
-                        });
-                    } catch (err) {
-                        this.adapter.log.warn(
-                            `Error while updating object "${this.topic2id[topic].id}" for Client: ${err as Error}`,
-                        );
-                    }
+                    // Not awaited: the state must be written now, or the next message of the topic, which
+                    // still sees the old type, writes its state first and is overwritten by this older one
+                    // (e.g. the messages queued while the object was created). The object is changed first,
+                    // so the type check of the state write sees "mixed".
+                    const objId = this.topic2id[topic].id;
                     stateObj.common.type = 'mixed';
+                    this.adapter
+                        .extendForeignObjectAsync(objId, { common: { type: 'mixed' } })
+                        .catch(err =>
+                            this.adapter.log.warn(`Error while updating object "${objId}" for Client: ${err as Error}`),
+                        );
                 }
 
                 if (this.topic2id[topic].id === `${this.adapter.namespace}.info.connection`) {
@@ -1341,6 +1394,11 @@ export default class MQTTClient {
                     }
                 }
             }
+        };
+        this.client.on('message', (topic: MqttTopic, message: Buffer): void => {
+            onMessage(topic, message).catch(err =>
+                this.adapter.log.error(`Cannot process the message of "${topic}": ${err as Error}`),
+            );
         });
 
         this.client.on('connect', () => {

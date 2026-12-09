@@ -926,6 +926,148 @@ describe('MQTT client: send all states again periodically (#371)', function () {
     });
 });
 
+describe('MQTT client: messages to a new topic', function () {
+    const Server = require('../build/lib/MQTTServer').default;
+    const mqtt = require('mqtt');
+    this.timeout(10000);
+
+    it('are all written in the order they came while the object is created', async () => {
+        const brokerPort = ++port;
+        const brokerAdapter = new Adapter({ port: brokerPort, defaultQoS: 0, onchange: true });
+        const broker = new Server(brokerAdapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientOrder',
+            patterns: 'corder/#',
+            onchange: true,
+        });
+        const written: unknown[] = [];
+        const setState = adapter.setForeignStateAsync.bind(adapter);
+        adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+            if (id === 'mqtt.0.corder.new') {
+                written.push(typeof state === 'object' && state !== null ? state.val : state);
+            }
+            return (setState as any)(id, state, ...rest);
+        }) as typeof adapter.setForeignStateAsync;
+        const client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        const publisher = mqtt.connect(`mqtt://127.0.0.1:${brokerPort}`, {
+            clientId: 'clientOrderPub',
+            reconnectPeriod: 0,
+        });
+        await new Promise(resolve => publisher.on('connect', resolve));
+        // no await between them: all four reach the client while it creates the object of the topic
+        for (const value of ['a', 'b', 'c', 'd']) {
+            publisher.publish('corder/new', value, { qos: 0 });
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000));
+
+        publisher.end(true);
+        client.destroy();
+        await new Promise(resolve => broker.destroy(resolve));
+        assert.deepStrictEqual(written, ['a', 'b', 'c', 'd'], 'before, only "a" was written');
+    });
+
+    it('a topic whose object could not be created is tried again with the next message', async () => {
+        const brokerPort = ++port;
+        const brokerAdapter = new Adapter({ port: brokerPort, defaultQoS: 0, onchange: true });
+        const broker = new Server(brokerAdapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const adapter = new Adapter({
+            port: brokerPort,
+            url: '127.0.0.1',
+            clientId: 'clientObjFail',
+            patterns: 'cfail/#',
+            onchange: true,
+        });
+        // the first attempt to write the object fails
+        let failures = 1;
+        const setObject = adapter.setForeignObject.bind(adapter);
+        adapter.setForeignObject = ((id: string, obj: any, cb?: any) => {
+            if (id === 'mqtt.0.cfail.new' && failures > 0) {
+                failures--;
+                throw new Error('object DB not reachable');
+            }
+            return setObject(id, obj, cb);
+        }) as typeof adapter.setForeignObject;
+        const client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        const publisher = mqtt.connect(`mqtt://127.0.0.1:${brokerPort}`, {
+            clientId: 'clientObjFailPub',
+            reconnectPeriod: 0,
+        });
+        await new Promise(resolve => publisher.on('connect', resolve));
+        publisher.publish('cfail/new', 'a', { qos: 0 });
+        publisher.publish('cfail/new', 'b', { qos: 0 });
+        await new Promise(resolve => setTimeout(resolve, 500));
+        publisher.publish('cfail/new', 'c', { qos: 0 });
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        const state = await adapter.getForeignStateAsync('mqtt.0.cfail.new');
+        publisher.end(true);
+        client.destroy();
+        await new Promise(resolve => broker.destroy(resolve));
+        assert.strictEqual(state?.val, 'c', 'before, the topic stayed blocked until the instance restarted');
+    });
+
+    for (const onchange of [true, false]) {
+        it(`a value that changes the type does not overtake the next one (onchange ${onchange})`, async () => {
+            // A broker that forwards every message at once and in order, so only the order of the client is tested
+            const brokerPort = ++port;
+            const broker = new SimulatedServer({ port: brokerPort, dontSend: true });
+            const adapter = new Adapter({
+                port: brokerPort,
+                url: '127.0.0.1',
+                clientId: `clientType${brokerPort}`,
+                patterns: 'ctype/#',
+                onchange,
+            });
+            const written: unknown[] = [];
+            const setState = adapter.setForeignStateAsync.bind(adapter);
+            adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+                if (id === 'mqtt.0.ctype.new') {
+                    written.push(typeof state === 'object' && state !== null ? state.val : state);
+                }
+                return (setState as any)(id, state, ...rest);
+            }) as typeof adapter.setForeignStateAsync;
+            let publisher: any;
+            await new Promise<void>(resolve => {
+                publisher = new ClientEmitter(
+                    isConnected => isConnected && resolve(),
+                    () => {},
+                    {
+                        url: `127.0.0.1:${brokerPort}`,
+                        clientId: `clientTypePub${brokerPort}`,
+                    },
+                );
+            });
+            const client = new Client(adapter, {});
+            await new Promise(resolve => setTimeout(resolve, 800));
+
+            // "1" creates the object with type number, "x" changes it to mixed while "2" waits behind it
+            for (const value of ['1', 'x', '2']) {
+                publisher.publish('ctype/new', value);
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000));
+
+            const state = await adapter.getForeignStateAsync('mqtt.0.ctype.new');
+            const obj = await adapter.getForeignObjectAsync('mqtt.0.ctype.new');
+            publisher.destroy();
+            client.destroy();
+            await new Promise<void>(resolve => broker.stop(() => resolve()));
+            assert.deepStrictEqual(written, [1, 'x', 2], 'before, "2" was written before "x"');
+            assert.strictEqual(state?.val, 2);
+            assert.strictEqual(obj?.common.type, 'mixed');
+        });
+    }
+});
+
 describe('MQTT client: loop protection when the state change comes early (#732)', function () {
     let simulatedServer: SimulatedServer | null = null;
     let client: any;
