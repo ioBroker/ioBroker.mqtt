@@ -4318,6 +4318,52 @@ describe('MQTT server: messages to a new topic', function () {
         assert.deepStrictEqual(written, ['a', 'b', 'c', 'd']);
         assert.strictEqual(states['mqtt.0.order.new'].val, 'd');
     });
+
+    it('a value that changes the type keeps its place, in the state and when forwarded', async () => {
+        const serverPort = ++port;
+        const adapter = new Adapter({ port: serverPort, defaultQoS: 0, onchange: true });
+        const written: unknown[] = [];
+        const setState = adapter.setForeignStateAsync.bind(adapter);
+        adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+            if (id === 'mqtt.0.order.type') {
+                written.push(typeof state === 'object' && state !== null ? state.val : state);
+            }
+            return (setState as any)(id, state, ...rest);
+        }) as typeof adapter.setForeignStateAsync;
+        const states: Record<string, any> = {};
+        const server = new Server(adapter, states);
+        await new Promise(resolve => setTimeout(resolve, 200));
+
+        const subscriber = mqtt.connect(`mqtt://127.0.0.1:${serverPort}`, {
+            clientId: 'typeSub',
+            reconnectPeriod: 0,
+        });
+        await new Promise(resolve => subscriber.on('connect', resolve));
+        const forwarded: string[] = [];
+        subscriber.on('message', (topic: string, payload: Buffer) => {
+            if (topic === 'order/type') {
+                forwarded.push(payload.toString());
+            }
+        });
+        await new Promise(resolve => subscriber.subscribe('order/type', resolve));
+
+        const client = mqtt.connect(`mqtt://127.0.0.1:${serverPort}`, { clientId: 'typePub', reconnectPeriod: 0 });
+        await new Promise(resolve => client.on('connect', resolve));
+        // "x" turns the number datapoint into "mixed"; "2" must not overtake it
+        for (const value of ['1', 'x', '2']) {
+            client.publish('order/type', value, { qos: 0 });
+        }
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        client.end(true);
+        subscriber.end(true);
+        await new Promise(resolve => server.destroy(resolve));
+        assert.deepStrictEqual(written, [1, 'x', 2]);
+        assert.deepStrictEqual(forwarded, ['1', 'x', '2']);
+        assert.strictEqual(states['mqtt.0.order.type'].val, 2);
+        const obj = await adapter.getForeignObjectAsync('mqtt.0.order.type');
+        assert.strictEqual((obj?.common as ioBroker.StateCommon).type, 'mixed');
+    });
 });
 
 describe('MQTT server: QoS of forwarded messages (#715)', function () {
