@@ -213,6 +213,8 @@ export default class MQTTServer {
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
+    /** States in the publish mask that have no object: not looked up again for every client and change */
+    private readonly idsWithoutObject = new Set<string>();
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
     private readonly resolvedTopics: Record<MqttTopic, true> = {};
@@ -466,6 +468,15 @@ export default class MQTTServer {
      *
      * @param id ID of the deleted object
      */
+    /**
+     * A state that had no object can be sent again once its object exists.
+     *
+     * @param id ID of the created or changed object
+     */
+    onObjectChanged(id: string): void {
+        this.idsWithoutObject.delete(id);
+    }
+
     onObjectDeleted(id: string): void {
         for (const [topic, entry] of Object.entries(this.topic2id)) {
             // an object which is being created right now is handled by its creation
@@ -992,7 +1003,7 @@ export default class MQTTServer {
         client._messages ||= [];
 
         const limit = client._receiveMaximum;
-        if (limit && this.inFlightCount(client) >= limit) {
+        if (limit && !this.hasFreeSlot(client, limit)) {
             client._pendingMessages ||= [];
             client._pendingMessages.push(message);
             this.adapter.log.debug(
@@ -1014,7 +1025,29 @@ export default class MQTTServer {
      * @returns The number of messages in flight
      */
     private inFlightCount(client: MqttClientConnection): number {
-        return client._messages?.filter(message => message.cmd === 'publish').length ?? 0;
+        let count = 0;
+        for (const message of client._messages ?? []) {
+            if (message.cmd === 'publish') {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Whether the client's receive maximum allows one more QoS 1/2 message.
+     *
+     * Every entry of the queue counts at most once, so a queue shorter than the limit cannot have
+     * reached it. That spares counting the queue for every message: MQTT 5 clients announce 65535
+     * unless they say otherwise, and counting made sending n states to a slow client cost O(n²),
+     * about 2 s for 20000 states.
+     *
+     * @param client The receiving client
+     * @param limit The client's receive maximum
+     * @returns Whether a message may be sent now
+     */
+    private hasFreeSlot(client: MqttClientConnection, limit: number): boolean {
+        return (client._messages?.length ?? 0) < limit || this.inFlightCount(client) < limit;
     }
 
     /**
@@ -1028,7 +1061,7 @@ export default class MQTTServer {
             return;
         }
 
-        while (client._pendingMessages.length && this.inFlightCount(client) < limit) {
+        while (client._pendingMessages.length && this.hasFreeSlot(client, limit)) {
             const message = client._pendingMessages.shift()!;
             if (message.expiresAt && message.expiresAt <= Date.now()) {
                 this.adapter.log.debug(`Client [${client.id}] Queued message for "${message.topic}" expired`);
@@ -1270,12 +1303,22 @@ export default class MQTTServer {
         delivery: MessageDelivery = 'live',
     ): void {
         if (!this.id2topic[id]) {
+            // Without an object there is no topic. Looking it up again for every client and every
+            // change of such a state only costs database requests, see onObjectChanged().
+            if (this.idsWithoutObject.has(id)) {
+                cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
+                return;
+            }
             void this.adapter.getForeignObject(id, (err, obj) => {
                 if (err) {
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (err: ${err})`);
                     return;
                 }
                 if (!obj) {
+                    if (!this.idsWithoutObject.has(id)) {
+                        this.idsWithoutObject.add(id);
+                        this.adapter.log.debug(`State "${id}" has no object, it is not sent until the object exists`);
+                    }
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
                     return;
                 }

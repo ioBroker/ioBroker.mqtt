@@ -481,6 +481,8 @@ class MQTT extends Adapter {
         if (!obj) {
             this.server?.onObjectDeleted(id);
             this.client?.onObjectDeleted(id);
+        } else {
+            this.server?.onObjectChanged(id);
         }
     };
 
