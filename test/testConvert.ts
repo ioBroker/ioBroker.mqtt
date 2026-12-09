@@ -7,7 +7,7 @@ const {
     convertID2topic,
     pattern2RegEx,
     parseTopicList,
-    isEchoOfReceived,
+    findEchoIndex,
     findIdForTopic,
     parseSharedTopic,
     clientId2objectId,
@@ -419,29 +419,70 @@ describe('Test convert version', function () {
         });
     });
 
-    describe('isEchoOfReceived (loop protection #414)', () => {
+    describe('findEchoIndex (loop protection #414)', () => {
         it('suppresses a matching value within the window', () => {
-            assert.strictEqual(isEchoOfReceived({ val: '"on"', ts: 1000 }, '"on"', 1500, 2000), true);
+            assert.strictEqual(findEchoIndex([{ val: '"on"', ts: 1000 }], '"on"', 1500, 2000), 0);
         });
 
         it('does not suppress a different value within the window', () => {
-            assert.strictEqual(isEchoOfReceived({ val: '"on"', ts: 1000 }, '"off"', 1500, 2000), false);
+            assert.strictEqual(findEchoIndex([{ val: '"on"', ts: 1000 }], '"off"', 1500, 2000), -1);
         });
 
         it('does not suppress once the window has passed', () => {
-            assert.strictEqual(isEchoOfReceived({ val: '"on"', ts: 1000 }, '"on"', 3001, 2000), false);
+            assert.strictEqual(findEchoIndex([{ val: '"on"', ts: 1000 }], '"on"', 3001, 2000), -1);
         });
 
         it('suppresses exactly at the window boundary', () => {
-            assert.strictEqual(isEchoOfReceived({ val: '42', ts: 1000 }, '42', 3000, 2000), true);
+            assert.strictEqual(findEchoIndex([{ val: '42', ts: 1000 }], '42', 3000, 2000), 0);
         });
 
         it('is disabled when the interval is 0', () => {
-            assert.strictEqual(isEchoOfReceived({ val: '"on"', ts: 1000 }, '"on"', 1000, 0), false);
+            assert.strictEqual(findEchoIndex([{ val: '"on"', ts: 1000 }], '"on"', 1000, 0), -1);
         });
 
-        it('returns false when nothing was received yet', () => {
-            assert.strictEqual(isEchoOfReceived(undefined, '"on"', 1000, 2000), false);
+        it('returns -1 when nothing was received yet', () => {
+            assert.strictEqual(findEchoIndex(undefined, '"on"', 1000, 2000), -1);
+            assert.strictEqual(findEchoIndex([], '"on"', 1000, 2000), -1);
+        });
+
+        it('suppresses both values when two different values are in flight (#732)', () => {
+            const list = [
+                { val: '"A"', ts: 1000 },
+                { val: '"B"', ts: 1010 },
+            ];
+            const a = findEchoIndex(list, '"A"', 1020, 2000);
+            assert.strictEqual(a, 0);
+            list.splice(a, 1);
+            const b = findEchoIndex(list, '"B"', 1030, 2000);
+            assert.strictEqual(b, 0);
+            list.splice(b, 1);
+            assert.strictEqual(list.length, 0);
+        });
+
+        it('a consumed entry does not suppress a second identical change (#732)', () => {
+            const list = [{ val: '"A"', ts: 1000 }];
+            const index = findEchoIndex(list, '"A"', 1010, 2000);
+            assert.strictEqual(index, 0);
+            list.splice(index, 1);
+            assert.strictEqual(findEchoIndex(list, '"A"', 1020, 2000), -1);
+        });
+
+        it('ignores expired entries and finds a later one with the same value', () => {
+            const list = [
+                { val: '"A"', ts: 1000 },
+                { val: '"A"', ts: 2500 },
+            ];
+            assert.strictEqual(findEchoIndex(list, '"A"', 3500, 2000), 1);
+            assert.strictEqual(findEchoIndex([{ val: '"A"', ts: 1000 }], '"A"', 3500, 2000), -1);
+        });
+
+        it('is disabled for several entries when the interval is 0 or undefined', () => {
+            const list = [
+                { val: '"A"', ts: 1000 },
+                { val: '"B"', ts: 1000 },
+            ];
+            assert.strictEqual(findEchoIndex(list, '"A"', 1000, 0), -1);
+            assert.strictEqual(findEchoIndex(list, '"B"', 1000, undefined as unknown as number), -1);
         });
     });
 });

@@ -1016,3 +1016,111 @@ describe('MQTT client: messages to a new topic', function () {
         assert.strictEqual(state?.val, 'c', 'before, the topic stayed blocked until the instance restarted');
     });
 });
+
+describe('MQTT client: loop protection when the state change comes early (#732)', function () {
+    let simulatedServer: SimulatedServer | null = null;
+    let client: any;
+    let device: any;
+    this.timeout(10000);
+
+    afterEach(done => {
+        device?.destroy();
+        client?.destroy();
+        device = client = null;
+        simulatedServer ? simulatedServer.stop(done) : done();
+        simulatedServer = null;
+    });
+
+    /**
+     * Starts a broker, the client with "Send states (ack=true) too" as main.ts would call it, and a
+     * device that publishes values and records what it gets back. The simulated broker sends every
+     * message to every client, so the device sees its own values and every echo of the client.
+     *
+     * @param deliverChange How the state change of a write reaches the client
+     * @returns the adapter and the payloads the device got back (growing)
+     */
+    async function start(
+        deliverChange: (id: string, state: ioBroker.State) => void,
+    ): Promise<{ adapter: Adapter; seen: string[] }> {
+        const config: Record<string, any> = {
+            port: ++port,
+            url: '127.0.0.1',
+            clientId: `echoClient${port}`,
+            patterns: 'echo/#',
+            noEchoInterval: 2000,
+            onchange: false,
+        };
+        const adapter = new Adapter(config);
+        const setState = adapter.setForeignStateAsync.bind(adapter);
+        adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+            if (id.startsWith('mqtt.0.echo.')) {
+                const now = Date.now();
+                deliverChange(id, {
+                    val: typeof state === 'object' && state !== null ? state.val : state,
+                    ack: typeof state === 'object' && state !== null ? !!state.ack : false,
+                    ts: now,
+                    lc: now,
+                    from: 'system.adapter.mqtt.0',
+                    q: 0,
+                });
+            }
+            return (setState as any)(id, state, ...rest);
+        }) as typeof adapter.setForeignStateAsync;
+
+        simulatedServer = new SimulatedServer({ port, dontSend: true });
+        const seen: string[] = [];
+        await new Promise<void>(resolve => {
+            device = new ClientEmitter(
+                isConnected => isConnected && resolve(),
+                (topic, message) => topic.startsWith('echo/') && seen.push(message.toString()),
+                { url: `127.0.0.1:${port}`, clientId: `echoDevice${port}` },
+            );
+        });
+        client = new Client(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+        return { adapter, seen };
+    }
+
+    it('a received value is not published back if its state change comes before setState resolved', async () => {
+        // js-controller 8: the change event can overtake the answer of setState
+        const { adapter, seen } = await start((id, state) => client.onStateChange(id, state));
+
+        device.publish('echo/value', 'a');
+        await new Promise(resolve => setTimeout(resolve, 300));
+        device.publish('echo/value', 'b');
+        await new Promise(resolve => setTimeout(resolve, 500));
+
+        const state = await adapter.getForeignStateAsync('mqtt.0.echo.value');
+        assert.deepStrictEqual(seen, ['a', 'b'], 'the client must not publish the received values back');
+        assert.strictEqual(state?.val, 'b');
+    });
+
+    it('none of many values in flight on one topic is published back', async () => {
+        // All writes of a burst are sent before the first state change comes back, e.g. when the broker
+        // delivers the queued messages of a persistent session after a reconnect
+        const pending: [string, ioBroker.State][] = [];
+        let timer: NodeJS.Timeout | null = null;
+        const { adapter, seen } = await start((id, state) => {
+            pending.push([id, state]);
+            timer ||= setTimeout(() => {
+                timer = null;
+                for (const [changedId, changedState] of pending.splice(0)) {
+                    client.onStateChange(changedId, changedState);
+                }
+            }, 300);
+        });
+
+        // the first message creates the object, the burst then goes to a known topic
+        device.publish('echo/burst', 'init');
+        await new Promise(resolve => setTimeout(resolve, 600));
+        const burst = Array.from({ length: 50 }, (_, i) => `v${i}`);
+        for (const value of burst) {
+            device.publish('echo/burst', value);
+        }
+        await new Promise(resolve => setTimeout(resolve, 1000));
+
+        const state = await adapter.getForeignStateAsync('mqtt.0.echo.burst');
+        assert.deepStrictEqual(seen, ['init', ...burst], 'the client must not publish the received values back');
+        assert.strictEqual(state?.val, 'v49', 'an echo must not put an old value back into the state');
+    });
+});

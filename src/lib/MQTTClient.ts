@@ -10,13 +10,19 @@ import {
     isBinaryTopic,
     convertMessage,
     topic2filename,
-    isEchoOfReceived,
+    findEchoIndex,
     findIdForTopic,
     clientCertificateOptions,
 } from './common';
 import type { MqttAdapterConfig, MqttTopic } from './types';
 
 const messageboxRegex = new RegExp('\\.messagebox$');
+// Loop protection (#414): maximum number of received values remembered per state id. Entries expire
+// after `noEchoInterval` anyway, so this is only a safety net. It must not be small: all values of a
+// burst (e.g. the queued messages of a persistent session after a reconnect, mosquitto keeps up to
+// 1000 per client) are written before the first state change comes back, and a value pushed out of
+// the list would be published back as an old value.
+const MAX_RECEIVED_PER_ID = 1000;
 
 /**
  * Detects the CONNACK a broker sends when it does not know the requested protocol level:
@@ -99,9 +105,9 @@ export default class MQTTClient {
     // Topics ignored for their length, so the warning comes once per topic and not with every value
     private readonly tooLongTopics: Record<MqttTopic, true> = {};
     private readonly queueFullLogged: Record<MqttTopic, true> = {};
-    // Loop protection (#414): last value written to a state because it was received from the broker,
-    // keyed by state id, together with the time it was received. Used to suppress echoing it back.
-    private readonly lastReceived: Record<string, { val: string; ts: number }> = {};
+    // Loop protection (#414): values written to a state because they were received from the broker,
+    // keyed by state id, together with the time they were received. Used to suppress echoing them back.
+    private readonly lastReceived: Record<string, { val: string; ts: number }[]> = {};
     private readonly namespaceRegEx: RegExp;
     private connected = false;
     // Protocol level to connect with. Starts at the configured one and is lowered to MQTT 3.1.1
@@ -253,11 +259,72 @@ export default class MQTTClient {
      * Remembers a value that was written to a state because it was received from the broker, so a
      * subsequent state change carrying the same value can be recognised as an echo and not be
      * published back (loop protection, #414). Keyed by state id. A no-op when the protection is off.
+     *
+     * Must be called before the state is written, because the state change may arrive before the
+     * write resolved (js-controller 8). Several values may be in flight for one id, so all values
+     * received within `noEchoInterval` are kept.
+     *
+     * @param id The state id
+     * @param val The value that is written to the state
+     * @returns The remembered entry (to pass to `forgetReceived` if the write fails), or undefined
      */
-    private rememberReceived(id: string, val: unknown): void {
-        if (this.config.noEchoInterval) {
-            this.lastReceived[id] = { val: JSON.stringify(val ?? null), ts: Date.now() };
+    private rememberReceived(id: string, val: unknown): { val: string; ts: number } | undefined {
+        if (!this.config.noEchoInterval) {
+            return undefined;
         }
+        const now = Date.now();
+        const list = this.pruneReceived(id, now) || [];
+        const entry = { val: JSON.stringify(val ?? null), ts: now };
+        list.push(entry);
+        if (list.length > MAX_RECEIVED_PER_ID) {
+            list.splice(0, list.length - MAX_RECEIVED_PER_ID);
+        }
+        this.lastReceived[id] = list;
+        return entry;
+    }
+
+    /**
+     * Removes a remembered received value again, e.g. because writing the state failed or because
+     * its echo was suppressed.
+     *
+     * @param id The state id
+     * @param entry The entry returned by `rememberReceived`
+     */
+    private forgetReceived(id: string, entry: { val: string; ts: number } | undefined): void {
+        const list = this.lastReceived[id];
+        if (!entry || !list) {
+            return;
+        }
+        const index = list.indexOf(entry);
+        if (index !== -1) {
+            list.splice(index, 1);
+        }
+        if (!list.length) {
+            delete this.lastReceived[id];
+        }
+    }
+
+    /**
+     * Drops the remembered received values of a state id that are older than `noEchoInterval`.
+     *
+     * @param id The state id
+     * @param now The current timestamp in ms
+     * @returns The remaining list, or undefined if nothing is left
+     */
+    private pruneReceived(id: string, now: number): { val: string; ts: number }[] | undefined {
+        const list = this.lastReceived[id];
+        if (!list) {
+            return undefined;
+        }
+        // entries are pushed in the order they were received, so the expired ones are at the start
+        while (list.length && now - list[0].ts > this.config.noEchoInterval) {
+            list.shift();
+        }
+        if (!list.length) {
+            delete this.lastReceived[id];
+            return undefined;
+        }
+        return list;
     }
 
     /**
@@ -313,21 +380,20 @@ export default class MQTTClient {
         }
 
         // Loop protection (#414): do not publish a value straight back to the broker that we just
-        // received from it and stored as a state. The value must match and still be within the
-        // configured time window, so a later genuine change (or the same value after the window)
-        // is published normally.
-        if (
-            state &&
-            isEchoOfReceived(
-                this.lastReceived[id],
-                JSON.stringify(state.val ?? null),
-                Date.now(),
-                this.config.noEchoInterval,
-            )
-        ) {
-            this.adapter.log.debug(`Skip publish of "${id}": echo of a value just received from the broker`);
-            cb?.(id);
-            return;
+        // received from it and stored as a state. The value must match one of the received values
+        // and still be within the configured time window, so a later genuine change (or the same
+        // value after the window) is published normally. A matching entry is consumed, so every
+        // received value suppresses exactly one echo.
+        if (state && this.config.noEchoInterval && this.lastReceived[id]) {
+            const now = Date.now();
+            const received = this.pruneReceived(id, now);
+            const index = findEchoIndex(received, JSON.stringify(state.val ?? null), now, this.config.noEchoInterval);
+            if (index !== -1) {
+                this.forgetReceived(id, received![index]);
+                this.adapter.log.debug(`Skip publish of "${id}": echo of a value just received from the broker`);
+                cb?.(id);
+                return;
+            }
         }
 
         const topic = this.id2topic[id];
@@ -1113,6 +1179,17 @@ export default class MQTTClient {
                         );
                     }
 
+                    // Remember the received value so it is not published straight back (loop protection, #414).
+                    // This must happen before the state is written, the state change may arrive before the write resolved.
+                    const received = this.rememberReceived(
+                        stateObj._id,
+                        parsedMessage.isStateObject
+                            ? parsedMessage.message.val
+                            : typeof parsedMessage.message === 'object'
+                              ? JSON.stringify(parsedMessage.message)
+                              : parsedMessage.message,
+                    );
+
                     try {
                         if (typeof parsedMessage.message === 'object') {
                             // If there are forbidden properties, we save the message as JSON
@@ -1134,20 +1211,11 @@ export default class MQTTClient {
                             });
                         }
                     } catch (err) {
+                        this.forgetReceived(stateObj._id, received);
                         this.adapter.log.warn(
                             `Error while setting state "${this.topic2id[topic].id}" for Client: ${err as Error}`,
                         );
                     }
-
-                    // Remember the received value so it is not published straight back (loop protection, #414)
-                    this.rememberReceived(
-                        stateObj._id,
-                        parsedMessage.isStateObject
-                            ? parsedMessage.message.val
-                            : typeof parsedMessage.message === 'object'
-                              ? JSON.stringify(parsedMessage.message)
-                              : parsedMessage.message,
-                    );
 
                     // we do not need these values anymore
                     if (!this.config.onchange) {
@@ -1311,14 +1379,14 @@ export default class MQTTClient {
                         `Ignore State update for ${this.topic2id[topic].id} because this.adapter internal state.`,
                     );
                 } else if (value !== undefined && typeof value === 'object' && value.val !== undefined) {
+                    const stateId = this.topic2id[topic].id;
+                    // Remember the received value so it is not published straight back (loop protection, #414).
+                    // This must happen before the state is written, the state change may arrive before the write resolved.
+                    const received = this.rememberReceived(stateId, value.val);
                     try {
-                        await this.adapter.setForeignStateAsync(
-                            this.topic2id[topic].id,
-                            value as ioBroker.SettableState,
-                        );
-                        // Remember the received value so it is not published straight back (loop protection, #414)
-                        this.rememberReceived(this.topic2id[topic].id, value.val);
+                        await this.adapter.setForeignStateAsync(stateId, value as ioBroker.SettableState);
                     } catch (err) {
+                        this.forgetReceived(stateId, received);
                         this.adapter.log.warn(
                             `Error while setting state "${this.topic2id[topic].id}" for Client: ${err as Error}`,
                         );

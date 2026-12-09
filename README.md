@@ -243,6 +243,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (@GermanBluefox) Client: loop protection (#414) also works when the state change arrives before setState resolved (js-controller 8) and with several values in flight (#732)
 - (@GermanBluefox) New setting "Send all states again every (s)" (0 = off, the default). Client mode publishes all states of the state mask again in this interval, even if they did not change. Server mode sends every client the values of its subscriptions again, as on connect; "Do not replay topics" and *Only retained values* apply. A round that the broker never confirms does not stop the following ones (#371)
 - (@GermanBluefox) "Mask to publish own states": an entry with `!` in front excludes states from publishing, e.g. `*, !system.*, !javascript.0.private.*`. Excluded states are not sent on a change, and in client mode also not with "Publish all states at start". Entries without `!` work as before (#157)
 - (@GermanBluefox) Client mode: a broker that requires a client certificate (e.g. mosquitto with `require_certificate true`) can be used. The fields "Public certificate", "Private certificate" and "Chained certificate" are now also shown in client mode with "Secure" on. "Test connection" uses the TLS settings of the instance (client certificate, root certificate, "Reject unauthorized servers"); before it ignored them. If the broker refuses the client because of its certificate, the log says which setting helps (#202)

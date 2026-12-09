@@ -383,26 +383,28 @@ export function topic2filename(topic: MqttTopic): string {
  * When the adapter stores a message received from the broker as an ioBroker state, that write
  * triggers a state change which — if the adapter also publishes its own namespace — would be sent
  * straight back to the broker. The broker echoes it, the adapter stores it again, and so on: an
- * endless loop. To break it we remember the last value written for a state because it was received
+ * endless loop. To break it we remember the values written for a state because they were received
  * from the broker (together with a timestamp) and suppress publishing an outgoing value that is
- * still the very same, received-from-broker value within `intervalMs`.
+ * one of these received-from-broker values within `intervalMs`. Several values can be in flight for
+ * one state, so a short list is kept per state; the caller removes the found entry, so every
+ * received value suppresses exactly one echo.
  *
- * @param lastReceived The last value received from the broker for this id (serialized) and its timestamp, or undefined
- * @param outgoing The value that is about to be published (serialized the same way as `lastReceived.val`)
+ * @param received The values received from the broker for this id (serialized) with their timestamps, or undefined
+ * @param outgoing The value that is about to be published (serialized the same way as the `val` of the entries)
  * @param now The current timestamp in ms
  * @param intervalMs The suppression window in ms; `0` (or a falsy value) disables the protection entirely
- * @returns Whether the outgoing publish should be suppressed because it is an echo
+ * @returns The index of the first entry the outgoing value is an echo of, or -1 if it must be published
  */
-export function isEchoOfReceived(
-    lastReceived: { val: string; ts: number } | undefined,
+export function findEchoIndex(
+    received: { val: string; ts: number }[] | undefined,
     outgoing: string,
     now: number,
     intervalMs: number,
-): boolean {
-    if (!intervalMs || !lastReceived) {
-        return false;
+): number {
+    if (!intervalMs || !received) {
+        return -1;
     }
-    return lastReceived.val === outgoing && now - lastReceived.ts <= intervalMs;
+    return received.findIndex(entry => entry.val === outgoing && now - entry.ts <= intervalMs);
 }
 
 export function state2string(val: ioBroker.StateValue | ioBroker.State, sendStateObject?: boolean | null): string {
