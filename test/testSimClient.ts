@@ -1015,6 +1015,57 @@ describe('MQTT client: messages to a new topic', function () {
         await new Promise(resolve => broker.destroy(resolve));
         assert.strictEqual(state?.val, 'c', 'before, the topic stayed blocked until the instance restarted');
     });
+
+    for (const onchange of [true, false]) {
+        it(`a value that changes the type does not overtake the next one (onchange ${onchange})`, async () => {
+            // A broker that forwards every message at once and in order, so only the order of the client is tested
+            const brokerPort = ++port;
+            const broker = new SimulatedServer({ port: brokerPort, dontSend: true });
+            const adapter = new Adapter({
+                port: brokerPort,
+                url: '127.0.0.1',
+                clientId: `clientType${brokerPort}`,
+                patterns: 'ctype/#',
+                onchange,
+            });
+            const written: unknown[] = [];
+            const setState = adapter.setForeignStateAsync.bind(adapter);
+            adapter.setForeignStateAsync = ((id: string, state: any, ...rest: any[]) => {
+                if (id === 'mqtt.0.ctype.new') {
+                    written.push(typeof state === 'object' && state !== null ? state.val : state);
+                }
+                return (setState as any)(id, state, ...rest);
+            }) as typeof adapter.setForeignStateAsync;
+            let publisher: any;
+            await new Promise<void>(resolve => {
+                publisher = new ClientEmitter(
+                    isConnected => isConnected && resolve(),
+                    () => {},
+                    {
+                        url: `127.0.0.1:${brokerPort}`,
+                        clientId: `clientTypePub${brokerPort}`,
+                    },
+                );
+            });
+            const client = new Client(adapter, {});
+            await new Promise(resolve => setTimeout(resolve, 800));
+
+            // "1" creates the object with type number, "x" changes it to mixed while "2" waits behind it
+            for (const value of ['1', 'x', '2']) {
+                publisher.publish('ctype/new', value);
+            }
+            await new Promise(resolve => setTimeout(resolve, 1000));
+
+            const state = await adapter.getForeignStateAsync('mqtt.0.ctype.new');
+            const obj = await adapter.getForeignObjectAsync('mqtt.0.ctype.new');
+            publisher.destroy();
+            client.destroy();
+            await new Promise<void>(resolve => broker.stop(() => resolve()));
+            assert.deepStrictEqual(written, [1, 'x', 2], 'before, "2" was written before "x"');
+            assert.strictEqual(state?.val, 2);
+            assert.strictEqual(obj?.common.type, 'mixed');
+        });
+    }
 });
 
 describe('MQTT client: loop protection when the state change comes early (#732)', function () {

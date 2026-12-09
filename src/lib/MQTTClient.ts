@@ -1362,16 +1362,17 @@ export default class MQTTClient {
                     this.adapter.log.info(
                         `Client: Changed type of "${this.topic2id[topic].id}" from "${stateObj.common.type}" to "mixed"`,
                     );
-                    try {
-                        await this.adapter.extendForeignObjectAsync(this.topic2id[topic].id, {
-                            common: { type: 'mixed' },
-                        });
-                    } catch (err) {
-                        this.adapter.log.warn(
-                            `Error while updating object "${this.topic2id[topic].id}" for Client: ${err as Error}`,
-                        );
-                    }
+                    // Not awaited: the state must be written now, or the next message of the topic, which
+                    // still sees the old type, writes its state first and is overwritten by this older one
+                    // (e.g. the messages queued while the object was created). The object is changed first,
+                    // so the type check of the state write sees "mixed".
+                    const objId = this.topic2id[topic].id;
                     stateObj.common.type = 'mixed';
+                    this.adapter
+                        .extendForeignObjectAsync(objId, { common: { type: 'mixed' } })
+                        .catch(err =>
+                            this.adapter.log.warn(`Error while updating object "${objId}" for Client: ${err as Error}`),
+                        );
                 }
 
                 if (this.topic2id[topic].id === `${this.adapter.namespace}.info.connection`) {
