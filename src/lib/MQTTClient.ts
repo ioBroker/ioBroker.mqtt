@@ -17,8 +17,12 @@ import {
 import type { MqttAdapterConfig, MqttTopic } from './types';
 
 const messageboxRegex = new RegExp('\\.messagebox$');
-// Loop protection (#414): maximum number of received values remembered per state id
-const MAX_RECEIVED_PER_ID = 20;
+// Loop protection (#414): maximum number of received values remembered per state id. Entries expire
+// after `noEchoInterval` anyway, so this is only a safety net. It must not be small: all values of a
+// burst (e.g. the queued messages of a persistent session after a reconnect, mosquitto keeps up to
+// 1000 per client) are written before the first state change comes back, and a value pushed out of
+// the list would be published back as an old value.
+const MAX_RECEIVED_PER_ID = 1000;
 
 /**
  * Detects the CONNACK a broker sends when it does not know the requested protocol level:
