@@ -1983,11 +1983,11 @@ export default class MQTTServer {
 
             obj.native ||= {};
             obj.native.topic = topic;
-            try {
-                await this.adapter.setForeignObject(id, obj);
-            } catch (e) {
-                this.adapter.log.error(`Could not update object "${id}": ${(e as Error).message}`);
-            }
+            // Not awaited: the cached object is already up to date, and waiting here let the next
+            // message of this topic write and forward its value first (MQTT-4.6.0-6)
+            this.adapter
+                .setForeignObjectAsync(id, obj)
+                .catch(e => this.adapter.log.error(`Could not update object "${id}": ${(e as Error).message}`));
         }
 
         if (this.config.debug) {
@@ -2018,22 +2018,22 @@ export default class MQTTServer {
                 this.adapter.log.info(
                     `Server: Changed type of "${this.topic2id[topic].id}" from "${this.topic2id[topic].obj.common.type}" to "mixed"`,
                 );
-                try {
-                    await this.adapter.extendObject(this.topic2id[topic].id, { common: { type: 'mixed' } });
-                } catch (err) {
-                    this.adapter.log.warn(
-                        `Error while updating object "${this.topic2id[topic].id}" for Server: ${err as Error}`,
-                    );
-                }
+                // The cached type first and the object update not awaited, as above
                 this.topic2id[topic].obj.common.type = 'mixed';
+                const objId = this.topic2id[topic].id;
+                this.adapter
+                    .extendObjectAsync(objId, { common: { type: 'mixed' } })
+                    .catch(err =>
+                        this.adapter.log.warn(`Error while updating object "${objId}" for Server: ${err as Error}`),
+                    );
             }
+            // Before the write: the type check of the next message of this topic compares with this value
+            this.states[id] = value;
             try {
                 await this.adapter.setForeignStateAsync(id, value);
             } catch {
                 // ignore
             }
-
-            this.states[id] = value;
         } else {
             this.states[id] = { val: null, ack: isAck } as ioBroker.State;
         }
