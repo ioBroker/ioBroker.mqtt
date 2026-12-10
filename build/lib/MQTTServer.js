@@ -29,6 +29,15 @@ const TOPIC_ALIAS_MAXIMUM = 32;
  * subscriber does not get its own message back through the state change fan-out.
  */
 const NO_LOCAL_WINDOW = 2000;
+/** File in the file storage of the instance that keeps which topics are retained (#314) */
+const RETAINED_FILE = 'retained.json';
+/** Changes of the retained topics are written at most this often (ms) */
+const RETAINED_SAVE_DELAY = 10000;
+/**
+ * A state without object is looked up again at most this often (ms). Only the objects of the own
+ * namespace are subscribed, so for any other state this is how its object is found once it exists.
+ */
+const NO_OBJECT_RETRY = 60000;
 class MQTTServer {
     adapter;
     config;
@@ -37,8 +46,15 @@ class MQTTServer {
     serverWs = null;
     serverForWs = null;
     clients = {};
+    /** Topics whose object is still being looked up or created, see checkObject() */
+    pendingObjects = new Map();
     topic2id = {};
     id2topic = {};
+    /**
+     * States in the publish mask that have no object, with the time of the last lookup: not looked
+     * up again for every client and change, but only after NO_OBJECT_RETRY
+     */
+    idsWithoutObject = new Map();
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
     resolvedTopics = {};
@@ -48,6 +64,13 @@ class MQTTServer {
     // every client without knowing where it came from, so the MQTT 5 "No Local" option needs this
     // to recognise the publisher. Entries are only consulted for a short moment (see NO_LOCAL_WINDOW).
     lastPublisher = {};
+    // The QoS a client published a state with. The change comes back through `onStateChange`, and a
+    // forwarded message must not get a higher QoS than it was published with (MQTT-3.8.4-6, #715).
+    clientPublishQos = {};
+    // Per subscription set of a client or session (its `_subs`, shared by both), which subscriptions
+    // match a state ID, see matchingSubscriptions(). Dropped whenever the client subscribes or
+    // unsubscribes.
+    subscriptionMatches = new WeakMap();
     // Wills whose "Will Delay Interval" has not passed yet, keyed by client id. A client that comes
     // back within the delay cancels its own will (MQTT-5.0 3.1.3.2.2).
     delayedWills = {};
@@ -63,8 +86,13 @@ class MQTTServer {
     sharedGroups = {};
     messageId = 1;
     persistentSessions = {};
-    resending = false;
     resendTimer = null;
+    /** Sends all states again every "republishInterval" seconds (#371) */
+    republishTimer = null;
+    /** Checks once per second all connections for the keep alive and for a missing CONNECT */
+    idleTimer = null;
+    /** Every open connection, also those that did not send a CONNECT yet */
+    connections = new Set();
     verifiedObjects = {};
     updateClientsTimeout;
     clientsCleanupTimer = null;
@@ -74,9 +102,19 @@ class MQTTServer {
     updateClientsRestart = false;
     ignoredTopicsRegexes = [];
     ignoredTopics = [];
+    noReplayTopicsRegexes = [];
+    noReplayTopics = [];
     binaryTopicsRegexes = [];
     binaryTopics = [];
     states;
+    /** Which known values a client gets on SUBSCRIBE and on connect (#314) */
+    replayMode;
+    // Whether the last value of a state counts as retained, i.e. may be replayed in mode
+    // "retained" (#314). Only states whose flag is known are listed; see isRetained().
+    retainFlags = new Map();
+    retainedSaveTimer = null;
+    retainedSaveFailed = false;
+    ownFrom;
     constructor(adapter, states) {
         this.adapter = adapter;
         this.config = adapter.config;
@@ -88,12 +126,21 @@ class MQTTServer {
         if (ignored.patterns.length) {
             this.adapter.log.info(`Ignoring topics: ${ignored.patterns.join(', ')} (RegExp: ${ignored.regexes.map(r => r.source).join(' ')})`);
         }
+        const noReplay = (0, common_1.parseTopicList)(this.config.noReplayTopics, adapter, this.config.prefix, this.config.dotToUnderscore);
+        this.noReplayTopics = noReplay.patterns;
+        this.noReplayTopicsRegexes.push(...noReplay.regexes);
+        if (noReplay.patterns.length) {
+            this.adapter.log.info(`Not replaying stored values of topics: ${noReplay.patterns.join(', ')} (RegExp: ${noReplay.regexes.map(r => r.source).join(' ')})`);
+        }
         const binary = (0, common_1.parseTopicList)(this.config.binaryTopics, adapter, this.config.prefix, this.config.dotToUnderscore);
         this.binaryTopics = binary.patterns;
         this.binaryTopicsRegexes.push(...binary.regexes);
         if (binary.patterns.length) {
             this.adapter.log.info(`Storing topics as file: ${binary.patterns.join(', ')} (RegExp: ${binary.regexes.map(r => r.source).join(' ')})`);
         }
+        this.replayMode = (0, common_1.replayMode)(this.config.publishOnSubscribe);
+        this.ownFrom = `system.adapter.${this.adapter.namespace}`;
+        void this.loadRetainFlags();
         this.config.sendOnStartInterval = parseInt(this.config.sendOnStartInterval, 10) || 2000;
         this.config.sendInterval = parseInt(this.config.sendInterval, 10) || 0;
         this.init();
@@ -103,6 +150,24 @@ class MQTTServer {
             this.adapter.clearInterval(this.resendTimer);
             this.resendTimer = null;
         }
+        if (this.republishTimer) {
+            this.adapter.clearInterval(this.republishTimer);
+            this.republishTimer = null;
+        }
+        if (this.idleTimer) {
+            this.adapter.clearInterval(this.idleTimer);
+            this.idleTimer = null;
+        }
+        // close the open connections, otherwise server.close() waits for them until the safety timeout
+        for (const connection of this.connections) {
+            try {
+                connection.destroy();
+            }
+            catch {
+                // already gone
+            }
+        }
+        this.connections.clear();
         if (this.clientsCleanupTimer) {
             this.adapter.clearInterval(this.clientsCleanupTimer);
             this.clientsCleanupTimer = null;
@@ -113,8 +178,14 @@ class MQTTServer {
             delete this.delayedWills[clientId];
         }
         this.persistentSessions = {};
+        // write the last changes of the retained topics (best effort, the adapter is unloading)
+        if (this.retainedSaveTimer) {
+            this.adapter.clearTimeout(this.retainedSaveTimer);
+            this.retainedSaveTimer = null;
+            void this.saveRetainFlags();
+        }
         let tasks = 0;
-        // @KI_HINWEIS: destroy() runs while the adapter unloads; the adapter's own timers are cleared then,
+        // destroy() runs while the adapter unloads; the adapter's own timers are cleared then,
         // so this safety timeout uses the plain Node.js timer to make sure the callback is always called.
         let timeout = null;
         if (cb) {
@@ -130,7 +201,7 @@ class MQTTServer {
             tasks++;
             // to release all resources
             this.server.close(() => {
-                console.log('all gone!');
+                this.adapter.log.debug('MQTT server closed');
                 if (!--tasks && cb) {
                     if (timeout) {
                         clearTimeout(timeout);
@@ -145,8 +216,10 @@ class MQTTServer {
         if (this.serverForWs) {
             tasks++;
             // to release all resources
+            this.serverWs?.close();
+            this.serverWs = null;
             this.serverForWs.close(() => {
-                console.log('all ws gone!');
+                this.adapter.log.debug('MQTT WebSocket server closed');
                 if (!--tasks && cb) {
                     if (timeout) {
                         clearTimeout(timeout);
@@ -190,6 +263,15 @@ class MQTTServer {
         }
     }
     /**
+     * A state that had no object can be sent right away once its object exists. Only called for the
+     * objects of the own namespace (the only ones subscribed), others are found by NO_OBJECT_RETRY.
+     *
+     * @param id ID of the created or changed object
+     */
+    onObjectChanged(id) {
+        this.idsWithoutObject.delete(id);
+    }
+    /**
      * Forget the object of a deleted state: otherwise the next message of its topic writes the state without object.
      *
      * @param id ID of the deleted object
@@ -204,9 +286,13 @@ class MQTTServer {
     }
     onStateChange(id, state) {
         this.adapter.log.debug(`onStateChange ${id}: ${JSON.stringify(state)}`);
+        this.noteIoBrokerChange(id, state);
         if (!this.server) {
             return;
         }
+        // A change this instance wrote for a client keeps the QoS the client published it with; a
+        // value from ioBroker has no publisher and goes out with the QoS of the subscription (#715)
+        const publishQos = state?.from === this.ownFrom ? this.clientPublishQos[id] : undefined;
         setImmediate(() => {
             const sharedRecipients = this.resolveSharedRecipients(id);
             Object.keys(this.clients).forEach(k => {
@@ -216,11 +302,11 @@ class MQTTServer {
                 if (!this.isRecipient(this.clients[k], id, sharedRecipients, state)) {
                     return;
                 }
-                this.sendState2Client(this.clients[k], id, state, this.config.defaultQoS, !this.config.noRetain);
+                this.sendState2Client(this.clients[k], id, state, publishQos, !this.config.noRetain);
             });
             Object.keys(this.persistentSessions).forEach(clientId => {
                 if (!this.clients[clientId]) {
-                    this.getMqttMessage(this.persistentSessions[clientId], id, state, this.config.defaultQoS, !this.config.noRetain, (_err, message, persistentClient) => message &&
+                    this.getMqttMessage(this.persistentSessions[clientId], id, state, publishQos, !this.config.noRetain, (_err, message, persistentClient) => message &&
                         persistentClient &&
                         this.addMessageWithTopicCheck(persistentClient._messages, message));
                 }
@@ -420,23 +506,106 @@ class MQTTServer {
         };
     }
     /**
-     * A wildcard subscription remembers the IDs it matched in `_subsID`. When the subscription is
-     * removed or replaced, these entries have to go too, or the IDs are still delivered with the old
-     * QoS and options (MQTT-3.10.4-2, MQTT-3.8.4-3).
+     * Forgets which subscriptions of a client matched which IDs. Called whenever its subscriptions
+     * change, or a removed or replaced subscription would still deliver with its old QoS and
+     * options (MQTT-3.10.4-2, MQTT-3.8.4-3).
      *
      * @param client The client or offline session
-     * @param client._subsID The IDs the wildcard subscriptions matched so far
-     * @param subscriptions The subscriptions that end
      */
-    forgetCachedMatches(client, ...subscriptions) {
-        if (!client._subsID) {
-            return;
+    forgetMatches(client) {
+        if (client._subs) {
+            this.subscriptionMatches.delete(client._subs);
         }
-        for (const id of Object.keys(client._subsID)) {
-            if (subscriptions.includes(client._subsID[id])) {
-                delete client._subsID[id];
+    }
+    /**
+     * All subscriptions of a client that match a state ID: the exact one in `_subsID` and every
+     * wildcard one in `_subs`. A client may subscribe to overlapping filters, and a message has to
+     * respect all of them (MQTT-3.3.5-1). The result is kept until the subscriptions change.
+     *
+     * @param client The client or offline session
+     * @param id The state ID (or "<id>.set" for the "/set" topic of a command)
+     * @returns The matching subscriptions, empty if there is none
+     */
+    matchingSubscriptions(client, id) {
+        const subs = client._subs;
+        let cache = subs ? this.subscriptionMatches.get(subs) : undefined;
+        const cached = cache?.get(id);
+        if (cached) {
+            return cached;
+        }
+        const matches = [];
+        const exact = client._subsID?.[id];
+        if (exact) {
+            matches.push(exact);
+        }
+        if (subs) {
+            for (const filter of Object.keys(subs)) {
+                if (subs[filter].regex.test(id)) {
+                    matches.push(subs[filter]);
+                }
+            }
+            // only hits are kept: an ID without subscription stays cheap to check, but the cache does
+            // not grow with every state of the system
+            if (matches.length) {
+                if (!cache) {
+                    cache = new Map();
+                    this.subscriptionMatches.set(subs, cache);
+                }
+                cache.set(id, matches);
             }
         }
+        return matches;
+    }
+    /**
+     * The subscriptions of a client a message for a state is delivered through. They decide its QoS,
+     * its RETAIN flag and its MQTT 5 subscription identifiers; the client gets one message for all of
+     * them.
+     *
+     * A shared subscription only counts when no normal one matches: then the client was drawn for
+     * its group. An own message is not delivered through a "No Local" subscription (MQTT-5.0
+     * 3.8.3.1), but still through another one that matches.
+     *
+     * @param client The receiving client or offline session
+     * @param id The state ID
+     * @param isCommand A command, which also goes out on "<topic>/set" with `extraSet`
+     * @param delivery A live forward or the value the broker already had (to which "No Local" does
+     *  not apply, as before)
+     * @returns The subscriptions, empty if the message is not delivered to this client
+     */
+    deliveringSubscriptions(client, id, isCommand, delivery) {
+        let subscriptions = this.matchingSubscriptions(client, id);
+        if (isCommand) {
+            const set = this.matchingSubscriptions(client, `${id}.set`).filter(s => !subscriptions.includes(s));
+            if (set.length) {
+                subscriptions = [...subscriptions, ...set];
+            }
+        }
+        const unshared = subscriptions.filter(s => !s.shareName);
+        if (unshared.length) {
+            subscriptions = unshared;
+        }
+        if (delivery === 'live' && subscriptions.some(s => s.nl) && this.isOwnMessage(client, id)) {
+            subscriptions = subscriptions.filter(s => !s.nl);
+        }
+        return subscriptions;
+    }
+    /**
+     * The QoS a message goes out with: the highest QoS of all subscriptions it is delivered through
+     * (MQTT-3.3.5-1), but not higher than the QoS it was published with (MQTT-3.8.4-6). A value from
+     * ioBroker has no publisher and keeps the QoS of the subscription.
+     *
+     * @param subscriptions The subscriptions the message is delivered through
+     * @param publishQos The QoS of the PUBLISH the value came from, undefined for a value from ioBroker
+     * @returns The QoS of the outgoing message
+     */
+    deliveryQos(subscriptions, publishQos) {
+        let qos = 0;
+        for (const subscription of subscriptions) {
+            if (subscription.qos > qos) {
+                qos = subscription.qos;
+            }
+        }
+        return publishQos !== undefined && publishQos < qos ? publishQos : qos;
     }
     joinSharedGroup(shareName, pattern, regex, clientId) {
         const key = JSON.stringify([shareName, pattern]);
@@ -529,24 +698,6 @@ class MQTTServer {
         return !!(this.config.extraSet && state && !state.ack);
     }
     /**
-     * Finds the subscription of a client that matches an id and remembers it for the next message.
-     *
-     * @param client The subscribing client
-     * @param id The state id (or "<id>.set" for the "/set" topic of a command)
-     * @returns The matching subscription, or null if there is none
-     */
-    matchSubscription(client, id) {
-        if (client._subsID?.[id]) {
-            return client._subsID[id];
-        }
-        const pattern = client._subs ? this.checkPattern(client._subs, id) : null;
-        if (pattern) {
-            client._subsID ||= {};
-            client._subsID[id] = pattern;
-        }
-        return pattern;
-    }
-    /**
      * Checks whether a client has a normal (not shared) subscription matching a state.
      *
      * @param client The client
@@ -554,17 +705,7 @@ class MQTTServer {
      * @returns Whether a normal subscription matches
      */
     hasUnsharedMatch(client, id) {
-        if (client._subsID?.[id]) {
-            return !client._subsID[id].shareName;
-        }
-        if (client._subs) {
-            for (const topic of Object.keys(client._subs)) {
-                if (client._subs[topic].regex.test(id) && !client._subs[topic].shareName) {
-                    return true;
-                }
-            }
-        }
-        return false;
+        return this.matchingSubscriptions(client, id).some(s => !s.shareName);
     }
     /**
      * Sends one message to a client, honouring its MQTT 5 "Receive Maximum".
@@ -583,13 +724,14 @@ class MQTTServer {
         }
         client._messages ||= [];
         const limit = client._receiveMaximum;
-        if (limit && this.inFlightCount(client) >= limit) {
+        if (limit && !this.hasFreeSlot(client, limit)) {
             client._pendingMessages ||= [];
             client._pendingMessages.push(message);
             this.adapter.log.debug(`Client [${client.id}] receive maximum (${limit}) reached, "${message.topic}" has to wait`);
             return;
         }
         client.publish(message);
+        message.sent = true;
         client._messages.push(message);
     }
     /**
@@ -600,7 +742,28 @@ class MQTTServer {
      * @returns The number of messages in flight
      */
     inFlightCount(client) {
-        return client._messages?.filter(message => message.cmd === 'publish').length ?? 0;
+        let count = 0;
+        for (const message of client._messages ?? []) {
+            if (message.cmd === 'publish') {
+                count++;
+            }
+        }
+        return count;
+    }
+    /**
+     * Whether the client's receive maximum allows one more QoS 1/2 message.
+     *
+     * Every entry of the queue counts at most once, so a queue shorter than the limit cannot have
+     * reached it. That spares counting the queue for every message: MQTT 5 clients announce 65535
+     * unless they say otherwise, and counting made sending n states to a slow client cost O(n²),
+     * about 2 s for 20000 states.
+     *
+     * @param client The receiving client
+     * @param limit The client's receive maximum
+     * @returns Whether a message may be sent now
+     */
+    hasFreeSlot(client, limit) {
+        return (client._messages?.length ?? 0) < limit || this.inFlightCount(client) < limit;
     }
     /**
      * Sends what had to wait for the client's receive maximum, called whenever a slot became free.
@@ -612,7 +775,7 @@ class MQTTServer {
         if (!limit || !client._pendingMessages?.length) {
             return;
         }
-        while (client._pendingMessages.length && this.inFlightCount(client) < limit) {
+        while (client._pendingMessages.length && this.hasFreeSlot(client, limit)) {
             const message = client._pendingMessages.shift();
             if (message.expiresAt && message.expiresAt <= Date.now()) {
                 this.adapter.log.debug(`Client [${client.id}] Queued message for "${message.topic}" expired`);
@@ -620,27 +783,33 @@ class MQTTServer {
             }
             message.ts = Date.now();
             client.publish(message);
+            message.sent = true;
             client._messages.push(message);
         }
     }
     /**
      * Builds the MQTT 5 properties of an outgoing PUBLISH.
      *
-     * Currently that is the subscription identifier, which tells the client which of its
-     * subscriptions matched (MQTT-5.0 3.3.4). MQTT 3.1.1 clients get no properties at all.
+     * That is the subscription identifier, which tells the client which of its subscriptions matched
+     * (MQTT-5.0 3.3.4): one message for overlapping subscriptions carries the identifiers of all of
+     * them. MQTT 3.1.1 clients get no properties at all.
      *
      * @param client The receiving client
      * @param id The state id
+     * @param subscriptions The subscriptions the message is delivered through
      * @returns The properties, or undefined when there is nothing to send
      */
-    outgoingProperties(client, id) {
+    outgoingProperties(client, id, subscriptions) {
         if (client.protocolVersion !== 5) {
             return undefined;
         }
         const properties = {};
-        const subscriptionIdentifier = this.findSubscription(client, id)?.subscriptionIdentifier;
-        if (subscriptionIdentifier) {
-            properties.subscriptionIdentifier = subscriptionIdentifier;
+        // the wildcard filters are stored twice (with and without namespace), so an identifier can repeat
+        const identifiers = [
+            ...new Set(subscriptions.map(s => s.subscriptionIdentifier).filter((i) => !!i)),
+        ];
+        if (identifiers.length) {
+            properties.subscriptionIdentifier = identifiers.length === 1 ? identifiers[0] : identifiers;
         }
         // What is left of the publisher's "Message Expiry Interval" — the standard wants the value
         // it was published with minus the time it waited here (MQTT-5.0 3.3.2.3.3).
@@ -691,42 +860,41 @@ class MQTTServer {
      * MQTT 5 defines it per subscription (MQTT-5.0 3.8.3.1): a message delivered because the
      * subscription was just established is retained, everything forwarded afterwards carries
      * RETAIN 0 — unless the client asked for "Retain As Published", then it keeps the flag the
-     * message was published with.
+     * message was published with. With overlapping subscriptions one of them asking for it is enough.
      *
      * @param client The receiving client (or an offline session, which is never MQTT 5)
-     * @param id The state id
+     * @param subscriptions The subscriptions the message is delivered through
      * @param retain The flag the message was published with
      * @param delivery Whether this is retained delivery or a live forward
      * @returns The RETAIN flag to put on the wire
      */
-    effectiveRetain(client, id, retain, delivery) {
+    effectiveRetain(client, subscriptions, retain, delivery) {
         if (client.protocolVersion !== 5) {
             return retain;
         }
         if (delivery === 'retained') {
             return true;
         }
-        return this.findSubscription(client, id)?.rap ? retain : false;
+        return subscriptions.some(s => s.rap) ? retain : false;
     }
     /**
-     * Finds the subscription of a client that matches a state id.
+     * Whether a client just published this state itself, so a message about it is its own message.
      *
-     * @param client The subscribing client
-     * @param id The state id
-     * @returns The matching subscription, or undefined if there is none
+     * @param client The client the message would be sent to (an offline session never is)
+     * @param id The state id that changed
+     * @returns Whether the client published the state within the last moments
      */
-    findSubscription(client, id) {
-        if (client._subsID?.[id]) {
-            return client._subsID[id];
+    isOwnMessage(client, id) {
+        const secret = client.__secret;
+        const publisher = this.lastPublisher[id];
+        if (!publisher || !secret || publisher.secret !== secret) {
+            return false;
         }
-        if (client._subs) {
-            for (const topic of Object.keys(client._subs)) {
-                if (client._subs[topic].regex.test(id)) {
-                    return client._subs[topic];
-                }
-            }
+        if (Date.now() - publisher.ts > NO_LOCAL_WINDOW) {
+            delete this.lastPublisher[id];
+            return false;
         }
-        return undefined;
+        return true;
     }
     /**
      * Checks whether this client just published the state itself and subscribed with "No Local",
@@ -737,25 +905,19 @@ class MQTTServer {
      * @returns Whether the message has to be suppressed for this client
      */
     publishedItself(client, id) {
-        const publisher = this.lastPublisher[id];
-        if (!publisher || !client.__secret || publisher.secret !== client.__secret) {
-            return false;
-        }
-        if (Date.now() - publisher.ts > NO_LOCAL_WINDOW) {
-            delete this.lastPublisher[id];
-            return false;
-        }
-        return this.isNoLocal(client, id);
+        return this.isOwnMessage(client, id) && this.isNoLocal(client, id);
     }
     /**
-     * Checks whether the subscription that matches `id` was made with the MQTT 5 "No Local" option.
+     * Checks whether every subscription that matches `id` was made with the MQTT 5 "No Local" option.
+     * One without it still delivers the own message (MQTT-5.0 3.8.3.1).
      *
      * @param client The subscribing client
      * @param id The state id
      * @returns Whether the client asked not to receive its own messages for this topic
      */
     isNoLocal(client, id) {
-        return !!this.findSubscription(client, id)?.nl;
+        const subscriptions = this.matchingSubscriptions(client, id);
+        return subscriptions.length > 0 && subscriptions.every(s => s.nl);
     }
     /**
      * Applies the MQTT 5 topic alias of an incoming PUBLISH (MQTT-5.0 3.3.2.3.4).
@@ -797,17 +959,42 @@ class MQTTServer {
         }
         return true;
     }
+    /**
+     * Builds the message for a state to a client or offline session, if one of its subscriptions
+     * matches.
+     *
+     * @param client The receiving client or offline session
+     * @param id The state ID
+     * @param state The value to send
+     * @param qos The QoS of the PUBLISH the value came from, if a client published it; undefined for
+     *  a value from ioBroker. The message never gets a higher QoS (MQTT-3.8.4-6).
+     * @param retain The RETAIN flag the value was published with
+     * @param cb Gets the message, or none if the client is not subscribed
+     * @param delivery Whether this is the value the broker already had or a live forward
+     */
     getMqttMessage(client, id, state, qos, retain, cb, delivery = 'live') {
         if (!this.id2topic[id]) {
+            // Without an object there is no topic. Looking it up again for every client and every
+            // change of such a state only costs database requests, see onObjectChanged().
+            const missed = this.idsWithoutObject.get(id);
+            if (missed !== undefined && Date.now() - missed < NO_OBJECT_RETRY) {
+                cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
+                return;
+            }
             void this.adapter.getForeignObject(id, (err, obj) => {
                 if (err) {
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (err: ${err})`);
                     return;
                 }
                 if (!obj) {
+                    if (!this.idsWithoutObject.has(id)) {
+                        this.adapter.log.debug(`State "${id}" has no object, it is not sent until the object exists (checked again every ${NO_OBJECT_RETRY / 1000} s)`);
+                    }
+                    this.idsWithoutObject.set(id, Date.now());
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
                     return;
                 }
+                this.idsWithoutObject.delete(id);
                 if (!obj._id) {
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object has no id): ${JSON.stringify(obj)}`);
                     return;
@@ -845,25 +1032,23 @@ class MQTTServer {
         // a value. As the string "null", a client that deleted a topic got a value back (#682).
         const payload = state?.val != null ? (0, common_1.state2string)(state.val) : null;
         const isCommand = this.isCommand(state);
-        const subscription = this.matchSubscription(client, id) || (isCommand ? this.matchSubscription(client, `${id}.set`) : null);
-        if (subscription) {
+        const subscriptions = this.deliveringSubscriptions(client, id, isCommand, delivery);
+        if (subscriptions.length) {
             const topic = this.id2topic[id];
-            message = {
+            const messageQos = this.deliveryQos(subscriptions, qos);
+            message = this.addMessageAttributes({
                 topic: isCommand ? `${topic}/set` : topic,
                 payload,
-                qos: subscription.qos,
+                qos: messageQos,
                 retain: false,
                 ts: Date.now(),
                 count: 0,
                 messageId: 0,
-            };
-        }
-        if (message) {
-            message = this.addMessageAttributes(message, {
-                qos: qos ?? this.config.defaultQoS,
-                retain: this.effectiveRetain(client, id, retain ?? false, delivery),
+            }, {
+                qos: messageQos,
+                retain: this.effectiveRetain(client, subscriptions, retain ?? false, delivery),
             }, client);
-            const properties = this.outgoingProperties(client, id);
+            const properties = this.outgoingProperties(client, id, subscriptions);
             if (properties) {
                 message.properties = properties;
             }
@@ -968,8 +1153,158 @@ class MQTTServer {
         }
         this.deliver(client, message);
     }
+    /**
+     * Whether a value the broker already has may be sent to a client on SUBSCRIBE or on connect
+     * ("Publish own states on connect"). Live forwards do not pass here.
+     *
+     * @param client The receiving client
+     * @param id The state id
+     * @returns false if the value must not be replayed
+     */
+    mayReplay(client, id) {
+        // "Do not replay topics" (#709): never handed out as the value the broker already had, in
+        // every mode. Live forwards do not pass here.
+        if ((0, common_1.isIgnoredTopic)(id, this.noReplayTopicsRegexes)) {
+            if (this.config.debug) {
+                this.adapter.log.debug(`Client [${client.id}] not replaying the stored value of "${id}"`);
+            }
+            return false;
+        }
+        if (this.replayMode === 'retained' && !this.isRetained(id)) {
+            if (this.config.debug) {
+                this.adapter.log.debug(`Client [${client.id}] "${id}" is not retained, not replaying it`);
+            }
+            return false;
+        }
+        return true;
+    }
+    /**
+     * Whether the last value of a state counts as retained (#314). A value that a client published
+     * with RETAIN 1 is retained until the client deletes it with an empty retained message; a later
+     * message with RETAIN 0 does not change that (MQTT-3.3.1-12). The replayed value is always the
+     * current state, in ioBroker the state is the source of truth. A value set in ioBroker is
+     * published with RETAIN 1 unless "Publish messages without retain flag" is on, so a state from the
+     * "publish" mask counts as retained as long as no client published it without RETAIN.
+     *
+     * @param id The state id
+     * @returns Whether the value may be replayed in mode "retained"
+     */
+    isRetained(id) {
+        return this.retainFlags.get(id) ?? (!this.config.noRetain && !this.namespaceRegEx.test(id));
+    }
+    /**
+     * Remembers the RETAIN flag of a message a client published (#314).
+     *
+     * @param id The state id
+     * @param retain The RETAIN flag of the message
+     * @param empty Whether the payload is empty, which deletes a retained message (MQTT-3.3.1-10)
+     */
+    noteClientPublish(id, retain, empty) {
+        if (retain) {
+            this.setRetainFlag(id, !empty);
+        }
+        else if (!this.retainFlags.get(id)) {
+            this.setRetainFlag(id, false);
+        }
+    }
+    /**
+     * Remembers that a state was changed in ioBroker (#314). Changes this instance wrote for a client
+     * come back here too (from = this instance) and are already handled by noteClientPublish().
+     *
+     * @param id The state id
+     * @param state The new state, or null/undefined if it was deleted
+     */
+    noteIoBrokerChange(id, state) {
+        if (!state) {
+            if (this.retainFlags.delete(id)) {
+                this.scheduleRetainSave();
+            }
+            return;
+        }
+        // without RETAIN a change does not replace the retained message (MQTT-3.3.1-12)
+        if (this.config.noRetain || (state.from === this.ownFrom && this.retainFlags.has(id))) {
+            return;
+        }
+        if (this.namespaceRegEx.test(id)) {
+            this.setRetainFlag(id, true);
+        }
+        else if (this.retainFlags.delete(id)) {
+            // retained is the default for a state outside this instance, see isRetained()
+            this.scheduleRetainSave();
+        }
+    }
+    setRetainFlag(id, retained) {
+        if (this.retainFlags.get(id) !== retained) {
+            this.retainFlags.set(id, retained);
+            this.scheduleRetainSave();
+        }
+    }
+    /**
+     * Reads which topics are retained from the file storage. A missing or broken file starts with
+     * an empty list. Flags noted since the start are newer and are kept.
+     */
+    async loadRetainFlags() {
+        let data;
+        try {
+            const res = await this.adapter.readFileAsync(this.adapter.namespace, RETAINED_FILE);
+            data = JSON.parse(res.file.toString());
+        }
+        catch (e) {
+            this.adapter.log.debug(`No list of retained topics read, starting with an empty one: ${e}`);
+            return;
+        }
+        for (const [list, retained] of [
+            [data?.retained, true],
+            [data?.notRetained, false],
+        ]) {
+            if (Array.isArray(list)) {
+                for (const id of list) {
+                    if (typeof id === 'string' && !this.retainFlags.has(id)) {
+                        this.retainFlags.set(id, retained);
+                    }
+                }
+            }
+        }
+    }
+    scheduleRetainSave() {
+        this.retainedSaveTimer ||= this.adapter.setTimeout(() => {
+            this.retainedSaveTimer = null;
+            void this.saveRetainFlags();
+        }, RETAINED_SAVE_DELAY);
+    }
+    /**
+     * Writes which topics are retained to the file storage. Only what differs from the default of
+     * isRetained() is stored: retained states, and states outside this instance that are not.
+     */
+    async saveRetainFlags() {
+        const retained = [];
+        const notRetained = [];
+        for (const [id, flag] of this.retainFlags) {
+            if (flag) {
+                retained.push(id);
+            }
+            else if (!this.namespaceRegEx.test(id)) {
+                notRetained.push(id);
+            }
+        }
+        try {
+            await this.adapter.writeFileAsync(this.adapter.namespace, RETAINED_FILE, JSON.stringify({ retained, notRetained }));
+            this.retainedSaveFailed = false;
+        }
+        catch (e) {
+            // logged once, a broken file storage would otherwise fill the log every few seconds
+            if (!this.retainedSaveFailed) {
+                this.retainedSaveFailed = true;
+                this.adapter.log.warn(`Cannot store the list of retained topics: ${e}`);
+            }
+        }
+    }
     sendState2Client(client, id, state, qos, retain, cb, delivery = 'live') {
         if (messageboxRegex.test(id)) {
+            return;
+        }
+        if (delivery === 'retained' && !this.mayReplay(client, id)) {
+            cb?.(id);
             return;
         }
         // Binary state: send the raw file bytes instead of the stored URL string
@@ -996,24 +1331,13 @@ class MQTTServer {
         const topic = this.id2topic[id];
         const file = topic ? this.topic2id[topic]?.obj?.native?.file : undefined;
         // Determine whether the client is subscribed and with which QoS
-        let subQos;
-        if (client._subsID?.[id]) {
-            subQos = client._subsID[id].qos;
-        }
-        else if (client._subs) {
-            const pattern = this.checkPattern(client._subs, id);
-            if (pattern) {
-                subQos = pattern.qos;
-                client._subsID ||= {};
-                client._subsID[id] = pattern;
-            }
-        }
-        if (!topic || !file || subQos === undefined) {
+        const subscriptions = this.deliveringSubscriptions(client, id, false, delivery);
+        if (!topic || !file || !subscriptions.length) {
             // not subscribed or file unknown
             cb?.(id);
             return;
         }
-        const subscribedQos = subQos;
+        const messageQos = this.deliveryQos(subscriptions, qos);
         this.adapter
             .readFileAsync(this.adapter.namespace, file)
             .then(res => {
@@ -1022,16 +1346,20 @@ class MQTTServer {
                 cb?.(id);
                 return;
             }
-            const wireRetain = this.effectiveRetain(client, id, retain ?? false, delivery);
+            const wireRetain = this.effectiveRetain(client, subscriptions, retain ?? false, delivery);
             const message = this.addMessageAttributes({
                 topic,
                 payload: data,
-                qos: subscribedQos,
+                qos: messageQos,
                 retain: wireRetain,
                 ts: Date.now(),
                 count: 0,
                 messageId: 0,
-            }, { qos: qos ?? subscribedQos ?? this.config.defaultQoS, retain: wireRetain, binary: true }, client);
+            }, { qos: messageQos, retain: wireRetain, binary: true }, client);
+            const properties = this.outgoingProperties(client, id, subscriptions);
+            if (properties) {
+                message.properties = properties;
+            }
             if (this.config.debug) {
                 this.adapter.log.debug(`Client [${client.id}] send binary to this client "${message.topic}" (${data.length} bytes)`);
             }
@@ -1043,15 +1371,33 @@ class MQTTServer {
             cb?.(id);
         });
     }
-    sendStates2Client(client, list) {
+    sendStates2Client(client, list, done) {
         if (list?.length) {
             const id = list.shift() || '';
-            this.sendState2Client(client, id, this.states[id], 0, !this.config.noRetain, () => this.adapter.setTimeout(() => this.sendStates2Client(client, list), this.config.sendInterval), 
+            this.sendState2Client(client, id, this.states[id], 
+            // the value the broker has: the QoS of the subscription
+            undefined, !this.config.noRetain, () => this.adapter.setTimeout(() => this.sendStates2Client(client, list, done), this.config.sendInterval), 
             // these are the values the broker already had, not live forwards
             'retained');
         }
         else {
-            //return;
+            done?.();
+        }
+    }
+    /**
+     * Sends every connected client the values of its subscriptions again, even if they did not
+     * change, every "republishInterval" seconds (#371). They go out like the values sent on connect:
+     * "Do not replay topics" and "Only retained values" apply, so a command is not executed again.
+     * A client still busy with the previous run, or waiting for the values sent on connect, is
+     * skipped this time.
+     */
+    republishAll() {
+        for (const client of Object.values(this.clients)) {
+            if (!client || client._sendOnStart || client._republishing) {
+                continue;
+            }
+            client._republishing = true;
+            this.sendStates2Client(client, Object.keys(this.states), () => (client._republishing = false));
         }
     }
     resendMessages2Client(client, messages, i) {
@@ -1063,11 +1409,24 @@ class MQTTServer {
                 setImmediate(() => this.resendMessages2Client(client, messages, i));
                 return;
             }
+            let next = i + 1;
             try {
                 messages[i].ts = Date.now();
                 messages[i].count = 0; // keep at 0 in case checkResends fires between resend steps
                 this.adapter.log.debug(`Client [${client.id}] Resend messages on connect: ${messages[i].topic} and id ${messages[i].messageId} (${messages[i].cmd}) = ${messages[i].payload}`);
-                if (messages[i].cmd === 'publish') {
+                if (messages[i].cmd === 'publish' && !messages[i].qos) {
+                    // A QoS 0 message kept for the offline client goes out once and is done: nothing
+                    // acknowledges it, so it must not stay in the queue (and be sent again and again)
+                    client.publish(messages[i]);
+                    messages.splice(i, 1);
+                    next = i;
+                }
+                else if (messages[i].cmd === 'publish' && messages[i].released) {
+                    // The client already has the message and confirmed it with PUBREC: only the
+                    // PUBREL is repeated, never the PUBLISH again (MQTT-4.3.3-1, MQTT-4.4.0-1)
+                    client.pubrel({ messageId: messages[i].messageId });
+                }
+                else if (messages[i].cmd === 'publish') {
                     // An unacknowledged message is sent again with the identifier it had
                     // (MQTT-4.4.0-1). Only one without an identifier, or whose identifier is
                     // taken by another queued message, gets a new one.
@@ -1075,17 +1434,21 @@ class MQTTServer {
                         this.isMessageIdInFlight(client, messages[i].messageId, messages[i])) {
                         messages[i].messageId = this.getNextMessageId(client);
                     }
+                    // DUP only for a real redelivery; a message queued while the client was offline
+                    // goes out for the first time (MQTT-3.3.1-1)
+                    messages[i].dup = !!messages[i].sent && messages[i].qos > 0;
                     client.publish(messages[i]);
+                    messages[i].sent = true;
                 }
             }
             catch (e) {
                 this.adapter.log.warn(`Client [${client.id}] Cannot resend message: ${e}`);
             }
             if (this.config.sendInterval) {
-                this.adapter.setTimeout(() => this.resendMessages2Client(client, messages, i + 1), this.config.sendInterval);
+                this.adapter.setTimeout(() => this.resendMessages2Client(client, messages, next), this.config.sendInterval);
             }
             else {
-                setImmediate(() => this.resendMessages2Client(client, messages, i + 1));
+                setImmediate(() => this.resendMessages2Client(client, messages, next));
             }
         }
         else {
@@ -1123,6 +1486,8 @@ class MQTTServer {
         if (ignoreClient.__secret) {
             this.lastPublisher[id] = { secret: ignoreClient.__secret, ts: Date.now() };
         }
+        this.clientPublishQos[id] = qos;
+        this.noteClientPublish(id, retain, (0, common_1.isEmptyPayload)(message));
         if (expiryInterval) {
             this.messageExpiry[id] = Date.now() + expiryInterval * 1000;
         }
@@ -1189,12 +1554,12 @@ class MQTTServer {
             }
             obj.native ||= {};
             obj.native.topic = topic;
-            try {
-                await this.adapter.setForeignObject(id, obj);
-            }
-            catch (e) {
-                this.adapter.log.error(`Could not update object "${id}": ${e.message}`);
-            }
+            // Not awaited: the messages of a client are handled side by side, so a message that waited
+            // here was overtaken by the next one of the topic, which then was written and forwarded
+            // first (MQTT-4.6.0-6). The object write is sent before the state write anyway.
+            this.adapter
+                .setForeignObjectAsync(id, obj)
+                .catch(e => this.adapter.log.error(`Could not update object "${id}": ${e.message}`));
         }
         if (this.config.debug) {
             this.adapter.log.debug(`Server received "${topic}" (${typeof message}): ${JSON.stringify(message)}`);
@@ -1222,21 +1587,22 @@ class MQTTServer {
                 this.topic2id[topic].obj.common.type !== 'mixed' &&
                 this.topic2id[topic].obj.common.type !== typeof value.val) {
                 this.adapter.log.info(`Server: Changed type of "${this.topic2id[topic].id}" from "${this.topic2id[topic].obj.common.type}" to "mixed"`);
-                try {
-                    await this.adapter.extendObject(this.topic2id[topic].id, { common: { type: 'mixed' } });
-                }
-                catch (err) {
-                    this.adapter.log.warn(`Error while updating object "${this.topic2id[topic].id}" for Server: ${err}`);
-                }
+                // Not awaited, see above: the cached type is set first, so the next message sees it
+                const objId = this.topic2id[topic].id;
                 this.topic2id[topic].obj.common.type = 'mixed';
+                this.adapter
+                    .extendObjectAsync(objId, { common: { type: 'mixed' } })
+                    .catch(err => this.adapter.log.warn(`Error while updating object "${objId}" for Server: ${err}`));
             }
+            // Before the write: the type check above takes the previous value from here, and the next
+            // message of the topic may be handled before this write resolved
+            this.states[id] = value;
             try {
                 await this.adapter.setForeignStateAsync(id, value);
             }
             catch {
                 // ignore
             }
-            this.states[id] = value;
         }
         else {
             this.states[id] = { val: null, ack: isAck };
@@ -1306,7 +1672,24 @@ class MQTTServer {
         }
         return knownId;
     }
-    async checkObject(id, topic, message) {
+    /**
+     * Looks up or creates the object of a topic. Callers for the same topic at the same time share
+     * one lookup, so a message that arrives meanwhile can wait for it.
+     *
+     * @param id The state id for the topic
+     * @param topic The topic
+     * @param message The first payload, only used to choose the type of a new state
+     * @returns Resolves when topic2id[topic] is ready, rejects if the object must not be created
+     */
+    checkObject(id, topic, message) {
+        let pending = this.pendingObjects.get(topic);
+        if (!pending) {
+            pending = this.findOrCreateObject(id, topic, message).finally(() => this.pendingObjects.delete(topic));
+            this.pendingObjects.set(topic, pending);
+        }
+        return pending;
+    }
+    async findOrCreateObject(id, topic, message) {
         // Topic of a state we publish ourselves whose ID cannot be restored from it
         // ("+"/"#"/whitespace became "_") — resolve it back to the original state.
         // For a received message this already happened in `onMessage`; this call covers the
@@ -1524,6 +1907,7 @@ class MQTTServer {
         if (this.config.debug) {
             this.adapter.log.debug(`Server stored binary "${topic}" (${message.length} bytes) as ${url}`);
         }
+        this.clientPublishQos[entry.id] = qos;
         try {
             await this.adapter.setForeignStateAsync(entry.id, state);
         }
@@ -1596,29 +1980,26 @@ class MQTTServer {
         // does the same, but it is only reached on a cache miss and the cache may already point
         // to a leftover state (see `resolveTopicId`).
         id = this.resolveTopicId(topic, id);
-        if (!this.topic2id[topic]) {
+        if (!this.topic2id[topic] || this.topic2id[topic].processing) {
+            // A message that arrives while the object of a new topic is still being created waits for
+            // it, so the messages of a topic are written in the order they came (MQTT-4.6.0-6).
+            // Before, it was dropped and the older message was written last.
+            const pending = this.topic2id[topic]
+                ? this.pendingObjects.get(topic)
+                : this.checkObject(id, topic, message);
             try {
-                await this.checkObject(id, topic, message);
+                await pending;
             }
             catch {
                 return;
             }
-        }
-        else if (this.topic2id[topic].processing) {
-            // still looking for ID
-            this.topic2id[topic].message = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing);
-            if (this.config.debug) {
-                this.adapter.log.debug(`Client [${client.id}] Server received (but in process) "${topic}" (${typeof this.topic2id[topic].message?.message}): ${JSON.stringify(this.topic2id[topic].message)}`);
+            // no object (e.g. "Do not create new objects"): the topic is ignored
+            if (!this.topic2id[topic] || this.topic2id[topic].processing) {
+                return;
             }
-            return;
         }
         let parsedMessage;
-        if (this.topic2id[topic].message) {
-            // get last received message
-            parsedMessage = this.topic2id[topic].message;
-            delete this.topic2id[topic].message;
-        }
-        else if (this.topic2id[topic].obj) {
+        if (this.topic2id[topic].obj) {
             parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, client.id);
         }
         if (qos) {
@@ -1633,16 +2014,20 @@ class MQTTServer {
                             ack: isAck,
                         };
                     // try to collect this message if a client subscribed
-                    this.getMqttMessage(this.persistentSessions[clientId], id, state, this.config.defaultQoS, true, (_err, sendMessage, persistentClient) => 
-                    // if sendMessage is defined, then the message should be delivered because subscribed, but we deliver the original message
+                    this.getMqttMessage(this.persistentSessions[clientId], id, state, qos, true, (_err, sendMessage, persistentClient) => 
+                    // if sendMessage is defined, then the message should be delivered because subscribed,
+                    // but we deliver the original message. Its QoS is the one it is delivered with:
+                    // not higher than the subscription allows (MQTT-3.8.4-6)
                     sendMessage &&
                         persistentClient &&
                         this.addMessageWithTopicCheck(persistentClient._messages, {
                             topic,
-                            qos,
+                            qos: sendMessage.qos,
                             retain,
                             // an identifier of this session, not the one of the publisher
-                            messageId: sendMessage.messageId || this.getNextMessageId(persistentClient),
+                            messageId: sendMessage.qos
+                                ? sendMessage.messageId || this.getNextMessageId(persistentClient)
+                                : 0,
                             ts: now,
                             payload: message,
                             count: 0,
@@ -1876,6 +2261,7 @@ class MQTTServer {
                 this.tlsErrorsLogged.delete((0, common_1.plainAddress)(stream.remoteAddress) ?? '');
             }
             const client = new MqttConnection_1.default(ws ? (0, websocket_stream_1.default)(stream) : stream);
+            this.connections.add(client);
             // Store unique connection identifier
             client.__secret = `${Date.now()}_${Math.round(Math.random() * 10000)}`;
             client.on('connect', (options) => {
@@ -2000,6 +2386,7 @@ class MQTTServer {
                     });
                     client._scramServerFinal = undefined;
                     this.clients[client.id] = client;
+                    client._accepted = true;
                     this.updateClients();
                     // The client is back before its will was published, so it must not be sent
                     // any more (MQTT-5.0 3.1.3.2.2).
@@ -2046,9 +2433,9 @@ class MQTTServer {
                         client._subsID = this.persistentSessions[client.id]._subsID;
                         client._subs = this.persistentSessions[client.id]._subs;
                         if (this.persistentSessions[client.id]._messages.length) {
-                            // Reset retry counters immediately so that checkResends() does not
-                            // see stale counts and disconnect the freshly reconnected client
-                            // during the 100 ms window before resendMessages2Client() runs.
+                            // Restart the clock of the queued messages, so that checkResends()
+                            // does not take them as unacknowledged for too long and close the
+                            // freshly reconnected client before resendMessages2Client() runs.
                             const now = Date.now();
                             for (const msg of this.persistentSessions[client.id]._messages) {
                                 msg.count = 0;
@@ -2063,11 +2450,10 @@ class MQTTServer {
                             }, 100, client.id);
                         }
                     }
-                    // set timeout for stream to 1,5 times keepalive [MQTT-3.1.2-24].
-                    if (!ws && client._keepalive !== 0) {
-                        const streamTimeoutSec = 1.5 * client._keepalive;
-                        stream.setTimeout(streamTimeoutSec * 1000);
-                        this.adapter.log.debug(`Client [${client.id}] with keepalive ${client._keepalive} set timeout to ${streamTimeoutSec} seconds`);
+                    // The keep alive (1.5 times the interval, MQTT-3.1.2-24) is checked by checkIdle(),
+                    // for TCP and WebSocket alike, and only incoming packets count.
+                    if (client._keepalive) {
+                        this.adapter.log.debug(`Client [${client.id}] with keepalive ${client._keepalive} set timeout to ${1.5 * client._keepalive} seconds`);
                     }
                 };
                 // MQTT 5 enhanced authentication: the client names a method instead of sending
@@ -2124,8 +2510,11 @@ class MQTTServer {
                     // client's, so only inbound messages waiting for a PUBREL can be duplicates.
                     const pack = client._messages?.find(e => e.cmd === 'pubrel' && e.messageId === packet.messageId);
                     if (pack) {
-                        // duplicate message => ignore
-                        this.adapter.log.info(`Client [${client.id}] Ignored duplicate message with ID: ${packet.messageId}`);
+                        // The client did not get our PUBREC and sends the message again: it is not
+                        // processed twice, but has to be confirmed again, otherwise the client
+                        // repeats it forever (MQTT-4.3.3-2, MQTT 5 §4.3.3)
+                        this.adapter.log.debug(`Client [${client.id}] Duplicate message with ID ${packet.messageId}, PUBREC sent again`);
+                        client.pubrec({ messageId: packet.messageId });
                         return;
                     }
                     packet.ts = Date.now();
@@ -2152,7 +2541,18 @@ class MQTTServer {
                 }
                 // remove this message from queue
                 const frame = client._messages?.find(e => e.cmd === 'publish' && e.messageId === packet.messageId);
-                if (frame) {
+                if (frame && (packet.reasonCode ?? 0) >= 0x80) {
+                    // MQTT 5: the client refused the message; the exchange ends here without
+                    // PUBREL and the identifier is free again (MQTT 5 §4.3.3)
+                    this.adapter.log.debug(`Client [${client.id}] refused message ${packet.messageId} for "${frame.topic}" (reason 0x${packet.reasonCode.toString(16)})`);
+                    client._messages.splice(client._messages.indexOf(frame), 1);
+                    this.flushPending(client);
+                }
+                else if (frame) {
+                    // From now on only the PUBREL is repeated, never the PUBLISH (MQTT-4.3.3-1)
+                    frame.released = true;
+                    frame.ts = Date.now();
+                    frame.count = 0;
                     client.pubrel({ messageId: packet.messageId });
                 }
                 else {
@@ -2213,12 +2613,20 @@ class MQTTServer {
                     pos = client._messages.findIndex(e => e.cmd === 'pubrel' && e.messageId === packet.messageId);
                 }
                 if (pos !== -1) {
+                    // Taken out of the queue before the await. receivedTopic() waits for the
+                    // database, meanwhile another PUBREL can change the queue and `pos` would point to a
+                    // different message (one message delivered twice, another one kept forever).
+                    const [message] = client._messages.splice(pos, 1);
                     client.pubcomp({ messageId: packet.messageId });
-                    await this.receivedTopic(client._messages[pos], client);
-                    client._messages.splice(pos, 1);
+                    await this.receivedTopic(message, client);
                 }
                 else {
-                    this.adapter.log.info(`Client [${client.id}] Received pubrel for unknown message ID: ${packet.messageId}`);
+                    // A repeated PUBREL (our PUBCOMP got lost) is confirmed again, otherwise the client
+                    // keeps the identifier busy forever (MQTT-4.3.3-2; MQTT 5 with reason 0x92)
+                    this.adapter.log.debug(`Client [${client.id}] Received pubrel for unknown message ID: ${packet.messageId}, PUBCOMP sent`);
+                    client.pubcomp(client.protocolVersion === 5
+                        ? { messageId: packet.messageId, reasonCode: 0x92 }
+                        : { messageId: packet.messageId });
                 }
             });
             // response for QoS1
@@ -2290,7 +2698,7 @@ class MQTTServer {
                     // Retain Handling 2 means the client does not want the value it already
                     // missed, only what is published from now on. A shared subscription never
                     // gets the stored value on subscribe either.
-                    const sendKnownValue = this.config.publishOnSubscribe && rh !== 2 && !shareName;
+                    const sendKnownValue = this.replayMode !== 'none' && rh !== 2 && !shareName;
                     if (shareName) {
                         // the group matches the IDs of the own namespace too, like a normal
                         // subscription does with its second entry below
@@ -2330,6 +2738,8 @@ class MQTTServer {
                             continue;
                         }
                         const exactRegex = new RegExp((0, common_1.pattern2RegEx)(id, this.adapter, this.config.prefix));
+                        // Retain Handling 1: the known value only for a new subscription (MQTT-5.0 3.8.3.1)
+                        const subscribedBefore = !!client._subsID[this.topic2id[topic].id];
                         client._subsID[this.topic2id[topic].id] = {
                             pattern: id,
                             regex: exactRegex,
@@ -2340,8 +2750,9 @@ class MQTTServer {
                             subscriptionIdentifier,
                             shareName,
                         };
+                        this.forgetMatches(client);
                         this.adapter.log.debug(`Client [${client.id}] subscribes on "${this.topic2id[topic].id}"`);
-                        if (sendKnownValue) {
+                        if (sendKnownValue && !(rh === 1 && subscribedBefore)) {
                             this.adapter.setTimeout(() => {
                                 this.adapter.log.debug(`Client [${client.id}] publishOnSubscribe`);
                                 this.sendState2Client(client, this.topic2id[topic].id, this.states[this.topic2id[topic].id], undefined, !this.config.noRetain, undefined, 'retained');
@@ -2360,9 +2771,8 @@ class MQTTServer {
                         }
                         const { plain, namespaced } = this.filterRegExps(topic);
                         const namespacedTopic = `${this.adapter.namespace}/${topic}`;
-                        // A SUBSCRIBE to a filter that is already subscribed replaces it (MQTT-3.8.4-3),
-                        // so the IDs the old one matched must not keep its QoS and options
-                        this.forgetCachedMatches(client, client._subs[topic], client._subs[namespacedTopic]);
+                        // Retain Handling 1: the known values only for a new subscription (MQTT-5.0 3.8.3.1)
+                        const subscribedBefore = !!client._subs[topic];
                         // add a simple pattern
                         client._subs[topic] = {
                             regex: new RegExp(plain),
@@ -2386,12 +2796,21 @@ class MQTTServer {
                             subscriptionIdentifier,
                             shareName,
                         };
+                        // A SUBSCRIBE to a filter that is already subscribed replaces it (MQTT-3.8.4-3),
+                        // so the IDs the old one matched must not keep its QoS and options
+                        this.forgetMatches(client);
                         this.adapter.log.debug(`Client [${client.id}] subscribes on "${topic}"  with regex /${namespaced}/`);
-                        if (sendKnownValue) {
+                        if (sendKnownValue && !(rh === 1 && subscribedBefore)) {
+                            // only the values of this filter, not again those of the other
+                            // subscriptions of the client (MQTT-3.8.4-4)
+                            const newSubs = {
+                                [topic]: client._subs[topic],
+                                [namespacedTopic]: client._subs[namespacedTopic],
+                            };
                             this.adapter.setTimeout(() => {
                                 this.adapter.log.debug(`Client [${client.id}] publishOnSubscribe send all known states`);
                                 Object.keys(this.states).forEach(savedId => {
-                                    if (this.checkPattern(client._subs, savedId)) {
+                                    if (this.checkPattern(newSubs, savedId)) {
                                         this.sendState2Client(client, savedId, this.states[savedId], undefined, !this.config.noRetain, undefined, 'retained');
                                     }
                                 });
@@ -2440,6 +2859,7 @@ class MQTTServer {
                             const _id = this.topic2id[topic].id;
                             if (client._subsID?.[_id]) {
                                 delete client._subsID[_id];
+                                this.forgetMatches(client);
                                 this.adapter.log.debug(`Client [${client.id}] unsubscribes on "${_id}"`);
                             }
                             else {
@@ -2460,7 +2880,7 @@ class MQTTServer {
                             this.adapter.log.debug(`Client [${client.id}] unsubscribes on "${topic}"`);
                             // the IDs this filter matched are cached and would still be delivered
                             // (MQTT-3.10.4-2)
-                            this.forgetCachedMatches(client, client._subs[topic], client._subs[`${this.adapter.namespace}/${topic}`]);
+                            this.forgetMatches(client);
                             delete client._subs[topic];
                             if (client._subs[`${this.adapter.namespace}/${topic}`]) {
                                 // add simple mqtt.0.pattern
@@ -2518,8 +2938,8 @@ class MQTTServer {
             client.on('close', (hadError) => this.clientClose(client, hadError ? 'closed because of error' : 'closed'));
             client.on('error', (e) => this.clientClose(client, e.toString()));
             client.on('disconnect', () => this.clientClose(client, 'disconnected'));
-            // client lost without a close
-            stream.on('timeout', () => this.clientClose(client, 'timeout'));
+            // the keep alive is checked in checkIdle(); here only the bookkeeping of the open connections
+            client.on('close', () => this.connections.delete(client));
         });
         (server || socket)
             .listen(port, bind, () => {
@@ -2529,61 +2949,68 @@ class MQTTServer {
         })
             .on('error', (err) => this.adapter.log.error(`Error starting MQTT (Setting up listener)${ws ? '-WebSocket' : ''}${ssl ? ' (Secure)' : ''}${this.config.user ? ' authenticated' : ''} server on ${bind || '0.0.0.0'}:${port}: ${err}`));
     }
+    /**
+     * Runs once per second over all open connections:
+     * - a client that sent nothing for 1.5 times its keep alive is disconnected (MQTT-3.1.2-24). Only
+     *   incoming packets count, so a client that only receives is noticed too; before, the socket
+     *   timeout was also reset by our own writes, and WebSocket connections had no timeout at all.
+     * - a connection that did not complete its CONNECT within the connect timeout is closed, so half open
+     *   sockets (port scanners, a stuck authentication) do not stay forever.
+     */
+    checkIdle() {
+        const now = Date.now();
+        // Not a setting in the admin: native.connectTimeout has no field there (30 from
+        // io-package.json); it is only read so that the tests can use a short time.
+        const connectTimeout = (parseInt(this.config.connectTimeout, 10) || 30) * 1000;
+        for (const client of this.connections) {
+            if (!client._accepted) {
+                if (now - client.openedAt > connectTimeout) {
+                    this.adapter.log.debug(`Connection from ${(0, common_1.plainAddress)(client.stream?.remoteAddress)} closed: no CONNECT within ${connectTimeout / 1000} seconds`);
+                    this.connections.delete(client);
+                    client.destroy();
+                }
+            }
+            else if (client._keepalive && now - client.lastIncoming > client._keepalive * 1500) {
+                this.connections.delete(client);
+                this.clientClose(client, 'timeout');
+            }
+        }
+    }
+    /**
+     * Runs every `retransmitInterval`: drops expired messages and closes connections without keep
+     * alive whose messages stay unacknowledged; then deletes old sessions.
+     *
+     * A message is not sent again while the connection stands, to no client. MQTT 5 forbids it
+     * (MQTT-4.4.0-1 in 5.0). MQTT 3.1.1 allows it, but over TCP a lost packet means a lost
+     * connection anyway: the resend mostly hit clients that were just slow, which then answered
+     * twice. As mosquitto does since 1.6, an unacknowledged message is sent again only after a
+     * reconnect with a kept session, see resendMessages2Client() (#715).
+     *
+     * A client with keep alive 0 switched off the only way to notice a dead connection. If a message
+     * to it stays unacknowledged for `retransmitInterval` × `retransmitCount`, its connection is
+     * closed; a persistent session keeps the message and sends it after the reconnect.
+     */
     checkResends() {
         const now = Date.now();
-        this.resending = true;
-        for (const clientId in this.clients) {
-            if (Object.prototype.hasOwnProperty.call(this.clients, clientId) && this.clients[clientId]?._messages) {
-                for (let m = this.clients[clientId]._messages.length - 1; m >= 0; m--) {
-                    const message = this.clients[clientId]._messages[m];
-                    if (message.expiresAt && message.expiresAt <= now) {
-                        this.adapter.log.debug(`Client [${clientId}] Message ${message.messageId} for "${message.topic}" expired, dropping it`);
-                        this.clients[clientId]._messages.splice(m, 1);
-                        continue;
-                    }
-                    if (now - message.ts >= this.config.retransmitInterval) {
-                        if (message.count > this.config.retransmitCount) {
-                            if (this.clients[clientId]._keepalive === 0) {
-                                // keepalive=0 means the client disabled the keepalive mechanism,
-                                // so the broker has no other way to detect a dead connection.
-                                // Disconnect now to preserve the QoS guarantee: clientClose()
-                                // keeps the persistent session intact so all queued messages
-                                // are resent on the next reconnection.
-                                this.adapter.log.warn(`Client [${clientId}] Message ${message.messageId} not acknowledged after ${message.count} retries - disconnecting client (keepalive=0)`);
-                                this.clientClose(this.clients[clientId], 'unresponsive - too many retransmissions');
-                                break; // _messages of this client are no longer valid after close
-                            }
-                            // keepalive > 0: the stream timeout (1.5 × keepalive) will close the
-                            // connection if the client is truly dead, as required by MQTT §3.1.2.10.
-                            // Keep retransmitting until that happens.
-                            this.adapter.log.debug(`Client [${clientId}] Message ${message.messageId} not acknowledged after ${message.count} retries - waiting for keepalive timeout (keepalive=${this.clients[clientId]._keepalive}s)`);
-                        }
-                        // resend this message
-                        message.count++;
-                        message.ts = now;
-                        try {
-                            this.adapter.log.debug(`Client [${clientId}] Resend for ${message.cmd} message topic: ${message.topic}, payload: ${message.payload}`);
-                            if (message.cmd === 'publish') {
-                                message.dup = true;
-                                this.clients[clientId].publish(message);
-                            }
-                            else if (message.cmd === 'pubrel') {
-                                this.clients[clientId].pubrec({
-                                    messageId: message.messageId,
-                                });
-                            }
-                        }
-                        catch (e) {
-                            this.adapter.log.warn(`Client [${clientId}] Cannot publish message: ${e}`);
-                        }
-                        if (this.config.sendInterval) {
-                            this.adapter.setTimeout(() => this.checkResends(), this.config.sendInterval);
-                        }
-                        else {
-                            setImmediate(() => this.checkResends());
-                        }
-                        return;
-                    }
+        const timeout = this.config.retransmitInterval * this.config.retransmitCount;
+        for (const clientId of Object.keys(this.clients)) {
+            const client = this.clients[clientId];
+            if (!client?._messages) {
+                continue;
+            }
+            for (let m = client._messages.length - 1; m >= 0; m--) {
+                const message = client._messages[m];
+                if (message.expiresAt && message.expiresAt <= now) {
+                    this.adapter.log.debug(`Client [${clientId}] Message ${message.messageId} for "${message.topic}" expired, dropping it`);
+                    client._messages.splice(m, 1);
+                    continue;
+                }
+                // only the messages of the broker: an inbound QoS 2 message waiting for its PUBREL
+                // is up to the client
+                if (client._keepalive === 0 && message.cmd === 'publish' && now - message.ts >= timeout) {
+                    this.adapter.log.warn(`Client [${clientId}] Message ${message.messageId} not acknowledged within ${Math.round(timeout / 1000)} seconds - disconnecting client (keepalive=0)`);
+                    this.clientClose(client, 'unresponsive - message not acknowledged');
+                    break; // _messages of this client are no longer valid after close
                 }
             }
         }
@@ -2596,7 +3023,6 @@ class MQTTServer {
                 }
             });
         }
-        this.resending = false;
     }
     init() {
         // create a connected object and state
@@ -2673,7 +3099,12 @@ class MQTTServer {
         else {
             this.startListeners();
         }
-        this.resendTimer = this.adapter.setInterval(() => !this.resending && this.checkResends(), this.config.retransmitInterval || 2000);
+        this.idleTimer = this.adapter.setInterval(() => this.checkIdle(), 1000);
+        this.resendTimer = this.adapter.setInterval(() => this.checkResends(), this.config.retransmitInterval || 2000);
+        const republishInterval = Number(this.config.republishInterval) || 0;
+        if (republishInterval > 0) {
+            this.republishTimer = this.adapter.setInterval(() => this.republishAll(), republishInterval * 1000);
+        }
         // remove the objects of clients that did not connect for a while: now and once a day
         if (!this.config.doNotCreateClientObjects && this.config.removeClientsAfterDays > 0) {
             const cleanup = () => {

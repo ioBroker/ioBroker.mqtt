@@ -39,6 +39,13 @@ class MqttConnection extends node_events_1.EventEmitter {
      * `undefined` means no limit was announced.
      */
     maximumPacketSize;
+    /** When the connection was opened (ms), to close connections that never send a CONNECT */
+    openedAt = Date.now();
+    /**
+     * When the last packet came in from the peer (ms). Only incoming packets count for the keep alive
+     * (MQTT-3.1.2-24): our own writes must not keep a silent client alive.
+     */
+    lastIncoming = Date.now();
     parser;
     destroyed = false;
     closeEmitted = false;
@@ -58,6 +65,7 @@ class MqttConnection extends node_events_1.EventEmitter {
         // parsed with the protocol level the client announced.
         this.parser = (0, mqtt_packet_1.parser)({ protocolVersion: 4 });
         this.parser.on('packet', (packet) => {
+            this.lastIncoming = Date.now();
             // A chunk can hold several packets; after a protocol violation the rest is dropped. Packets
             // that arrive with a regular close (e.g. the last PUBCOMP) are still processed.
             if (this.violated) {

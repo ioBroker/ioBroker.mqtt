@@ -5,7 +5,6 @@ var __importDefault = (this && this.__importDefault) || function (mod) {
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.checkPublicIP = checkPublicIP;
 const node_https_1 = __importDefault(require("node:https"));
-const mqtt_1 = require("mqtt");
 function _getPublicIP() {
     return new Promise((resolve, reject) => {
         node_https_1.default
@@ -17,7 +16,16 @@ function _getPublicIP() {
             .on('error', err => reject(new Error(err.message)));
     });
 }
-function _checkMqttServer(url) {
+async function _checkMqttServer(url) {
+    // A rejection means "reachable without protection", so a failing import must not reject:
+    // without MQTT.js the server simply cannot be checked
+    let connect;
+    try {
+        ({ connect } = await import('mqtt'));
+    }
+    catch {
+        return;
+    }
     return new Promise((resolve, reject) => {
         const opts = {
             clientId: 'ioBrokerChecker',
@@ -29,7 +37,7 @@ function _checkMqttServer(url) {
             clean: true,
             rejectUnauthorized: false /* added option to disable certification validation */,
         };
-        let client = (0, mqtt_1.connect)(url, opts);
+        let client = connect(url, opts);
         client.on('connect', () => {
             if (client) {
                 try {

@@ -13,30 +13,45 @@ exports.isEmptyPayload = isEmptyPayload;
 exports.isIgnoredTopic = isIgnoredTopic;
 exports.isBinaryTopic = isBinaryTopic;
 exports.topic2filename = topic2filename;
-exports.isEchoOfReceived = isEchoOfReceived;
+exports.findEchoIndex = findEchoIndex;
 exports.state2string = state2string;
 exports.convertTopic2id = convertTopic2id;
 exports.ensureObjectStructure = ensureObjectStructure;
 exports.convertMessage = convertMessage;
 exports.plainAddress = plainAddress;
 exports.publishDefaultFix = publishDefaultFix;
+exports.replayMode = replayMode;
+exports.publishOnSubscribeFix = publishOnSubscribeFix;
+exports.clientCertificateOptions = clientCertificateOptions;
+exports.parsePublishMask = parsePublishMask;
 const IOBROKER_STATE_PROPERTIES = ['val', 'ack', 'ts', 'q', 'lc', 'from', 'expire', 'user', 'c'];
+/**
+ * Whether an ID or mask lies in a namespace. Compared up to the next dot, so `mqtt.10.a` is not
+ * taken as part of `mqtt.1`.
+ *
+ * @param text ID or mask, e.g. `mqtt.1.a` or `mqtt.1.*`
+ * @param namespace e.g. `mqtt.1`
+ * @returns true for the namespace itself and everything below it
+ */
+function inNamespace(text, namespace) {
+    return !!text && (text === namespace || text.startsWith(`${namespace}.`));
+}
 function convertID2topic(id, pattern, prefix, namespace, removePrefix) {
     let topic;
     id = (id || '').toString();
     if (id.startsWith(removePrefix)) {
         id = id.substring(removePrefix.length);
     }
-    if (pattern?.startsWith(prefix + namespace)) {
+    if (inNamespace(pattern, prefix + namespace)) {
         topic = prefix + id;
     }
-    else if (pattern?.startsWith(namespace)) {
+    else if (inNamespace(pattern, namespace)) {
         topic = id;
     }
     else if (prefix && pattern?.startsWith(prefix)) {
         topic = prefix + id; // .substring(namespace.length + 1);
     }
-    else if (id.startsWith(namespace)) {
+    else if (id.startsWith(`${namespace}.`)) {
         topic = (prefix || '') + id.substring(namespace.length + 1);
     }
     else {
@@ -336,21 +351,23 @@ function topic2filename(topic) {
  * When the adapter stores a message received from the broker as an ioBroker state, that write
  * triggers a state change which — if the adapter also publishes its own namespace — would be sent
  * straight back to the broker. The broker echoes it, the adapter stores it again, and so on: an
- * endless loop. To break it we remember the last value written for a state because it was received
+ * endless loop. To break it we remember the values written for a state because they were received
  * from the broker (together with a timestamp) and suppress publishing an outgoing value that is
- * still the very same, received-from-broker value within `intervalMs`.
+ * one of these received-from-broker values within `intervalMs`. Several values can be in flight for
+ * one state, so a short list is kept per state; the caller removes the found entry, so every
+ * received value suppresses exactly one echo.
  *
- * @param lastReceived The last value received from the broker for this id (serialized) and its timestamp, or undefined
- * @param outgoing The value that is about to be published (serialized the same way as `lastReceived.val`)
+ * @param received The values received from the broker for this id (serialized) with their timestamps, or undefined
+ * @param outgoing The value that is about to be published (serialized the same way as the `val` of the entries)
  * @param now The current timestamp in ms
  * @param intervalMs The suppression window in ms; `0` (or a falsy value) disables the protection entirely
- * @returns Whether the outgoing publish should be suppressed because it is an echo
+ * @returns The index of the first entry the outgoing value is an echo of, or -1 if it must be published
  */
-function isEchoOfReceived(lastReceived, outgoing, now, intervalMs) {
-    if (!intervalMs || !lastReceived) {
-        return false;
+function findEchoIndex(received, outgoing, now, intervalMs) {
+    if (!intervalMs || !received) {
+        return -1;
     }
-    return lastReceived.val === outgoing && now - lastReceived.ts <= intervalMs;
+    return received.findIndex(entry => entry.val === outgoing && now - entry.ts <= intervalMs);
 }
 function state2string(val, sendStateObject) {
     if (sendStateObject === undefined || sendStateObject === null) {
@@ -399,7 +416,7 @@ function convertTopic2id(topic, dontCutNamespace, prefix, namespace, dotToUnders
     if (topic[topic.length - 1] === '.') {
         topic = topic.substring(0, topic.length - 1);
     }
-    if (!dontCutNamespace && topic.startsWith(namespace)) {
+    if (!dontCutNamespace && topic.startsWith(`${namespace}.`)) {
         topic = topic.substring(namespace.length + 1);
     }
     // If someone sent a training / we remove it
@@ -563,12 +580,91 @@ function plainAddress(address) {
  * @returns the native settings to write (the instance restarts then), or null if there is nothing to do
  */
 function publishDefaultFix(publish, instance, namespace, checked) {
-    // @KI_HINWEIS Instance 0 gets no marker and no restart: for it the default already is its own namespace
+    // Instance 0 gets no marker and no restart: for it the default already is its own namespace
     if (checked || !instance) {
         return null;
     }
     return publish === 'mqtt.0.*'
         ? { publish: `${namespace}.*`, publishDefaultChecked: true }
         : { publishDefaultChecked: true };
+}
+/**
+ * Reads the setting "On subscribe send". Up to 9.3.0 it was the checkbox "Publish states on
+ * subscribe", so `true` means `all` and `false` means `none`.
+ *
+ * @param setting the configured `publishOnSubscribe`
+ * @returns the mode to use
+ */
+function replayMode(setting) {
+    if (setting === 'all' || setting === 'retained' || setting === 'none') {
+        return setting;
+    }
+    return setting === true || setting === 'true' ? 'all' : 'none';
+}
+/**
+ * The old checkbox value of `publishOnSubscribe` is written once as the new select value, so the
+ * settings page shows it and the instance keeps behaving as before (#314).
+ *
+ * @param setting the configured `publishOnSubscribe`
+ * @returns the native setting to write (the instance restarts then), or null if there is nothing to do
+ */
+function publishOnSubscribeFix(setting) {
+    if (typeof setting === 'boolean' || setting === 'true' || setting === 'false') {
+        return { publishOnSubscribe: replayMode(setting) };
+    }
+    return null;
+}
+/**
+ * The certificate a client presents to a broker that asks for one (#202): the certificate and its
+ * private key from the certificates of ioBroker. A chained certificate (the intermediate
+ * certificates) is sent along with it, so the broker can build the chain; it does not change which
+ * brokers this client trusts.
+ *
+ * @param certificates the certificates js-controller loaded for the instance
+ * @returns the `cert` and `key` options of the TLS connection, or undefined without certificate
+ */
+function clientCertificateOptions(certificates) {
+    if (!certificates?.cert || !certificates.key) {
+        return undefined;
+    }
+    // js-controller hands the chained certificates out as a list, although the type says string
+    const chain = certificates.ca;
+    const chained = (Array.isArray(chain) ? chain : chain ? [chain] : []).map(c => c.trim()).filter(Boolean);
+    return {
+        cert: [certificates.cert.trim(), ...chained].join('\n'),
+        key: certificates.key,
+    };
+}
+/**
+ * Splits the "publish" mask into the patterns to subscribe and the exclusions (#157).
+ *
+ * Entries are separated by comma. An entry with "!" in front excludes the states it matches from
+ * publishing, e.g. `javascript.0.*, !javascript.0.private.*`. Like "Ignored topics", an exclusion
+ * without wildcard also covers everything below it (`!javascript.0.private`). MQTT notation
+ * (`mqtt/0/#`) is taken as ioBroker notation (`mqtt.0.*`).
+ *
+ * @param mask the configured "publish" mask
+ * @returns the patterns to subscribe (with the entry as written) and the exclusions
+ */
+function parsePublishMask(mask) {
+    const patterns = [];
+    const exclusions = [];
+    for (const entry of (mask || '').split(',')) {
+        const exclude = entry.trim().startsWith('!');
+        const original = entry.trim().replace(/^!\s*/, '');
+        if (!original) {
+            continue;
+        }
+        // an ioBroker ID never contains "/", so "mqtt/0/#" has to become "mqtt.0.*" to match anything
+        const pattern = original.includes('#') ? original.replace(/\//g, '.').replace(/#/g, '*') : original;
+        if (exclude) {
+            const regex = idPattern2RegEx(pattern);
+            exclusions.push(new RegExp(/[*+]/.test(pattern) ? regex : `${regex.slice(0, -1)}(\\..*)?$`));
+        }
+        else {
+            patterns.push({ pattern, original });
+        }
+    }
+    return { patterns, exclusions };
 }
 //# sourceMappingURL=common.js.map
