@@ -167,6 +167,12 @@ const RETAINED_FILE = 'retained.json';
 const RETAINED_SAVE_DELAY = 10000;
 
 /**
+ * A state without object is looked up again at most this often (ms). Only the objects of the own
+ * namespace are subscribed, so for any other state this is how its object is found once it exists.
+ */
+const NO_OBJECT_RETRY = 60000;
+
+/**
  * Why a message is sent to a client.
  *
  * `retained` means it is the value the broker already had and delivers because a subscription was
@@ -213,8 +219,11 @@ export default class MQTTServer {
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
-    /** States in the publish mask that have no object: not looked up again for every client and change */
-    private readonly idsWithoutObject = new Set<string>();
+    /**
+     * States in the publish mask that have no object, with the time of the last lookup: not looked
+     * up again for every client and change, but only after NO_OBJECT_RETRY
+     */
+    private readonly idsWithoutObject = new Map<string, number>();
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
     private readonly resolvedTopics: Record<MqttTopic, true> = {};
@@ -464,12 +473,8 @@ export default class MQTTServer {
     }
 
     /**
-     * Forget the object of a deleted state: otherwise the next message of its topic writes the state without object.
-     *
-     * @param id ID of the deleted object
-     */
-    /**
-     * A state that had no object can be sent again once its object exists.
+     * A state that had no object can be sent right away once its object exists. Only called for the
+     * objects of the own namespace (the only ones subscribed), others are found by NO_OBJECT_RETRY.
      *
      * @param id ID of the created or changed object
      */
@@ -477,6 +482,11 @@ export default class MQTTServer {
         this.idsWithoutObject.delete(id);
     }
 
+    /**
+     * Forget the object of a deleted state: otherwise the next message of its topic writes the state without object.
+     *
+     * @param id ID of the deleted object
+     */
     onObjectDeleted(id: string): void {
         for (const [topic, entry] of Object.entries(this.topic2id)) {
             // an object which is being created right now is handled by its creation
@@ -1305,7 +1315,8 @@ export default class MQTTServer {
         if (!this.id2topic[id]) {
             // Without an object there is no topic. Looking it up again for every client and every
             // change of such a state only costs database requests, see onObjectChanged().
-            if (this.idsWithoutObject.has(id)) {
+            const missed = this.idsWithoutObject.get(id);
+            if (missed !== undefined && Date.now() - missed < NO_OBJECT_RETRY) {
                 cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
                 return;
             }
@@ -1316,12 +1327,15 @@ export default class MQTTServer {
                 }
                 if (!obj) {
                     if (!this.idsWithoutObject.has(id)) {
-                        this.idsWithoutObject.add(id);
-                        this.adapter.log.debug(`State "${id}" has no object, it is not sent until the object exists`);
+                        this.adapter.log.debug(
+                            `State "${id}" has no object, it is not sent until the object exists (checked again every ${NO_OBJECT_RETRY / 1000} s)`,
+                        );
                     }
+                    this.idsWithoutObject.set(id, Date.now());
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
                     return;
                 }
+                this.idsWithoutObject.delete(id);
                 if (!obj._id) {
                     cb(
                         `Client [${client.id}] Cannot resolve topic name for ID: ${id} (object has no id): ${JSON.stringify(obj)}`,
