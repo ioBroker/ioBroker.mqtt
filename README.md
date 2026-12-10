@@ -35,7 +35,7 @@ This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](
 - **Publish only on change** - New messages will be sent to a client only if the state value changes. Every message sent by the client will be accepted, even if the value does not change.
 - **Publish own states on connect** - by every client connection the all known states will be sent to a client (defined by the state mask), to tell him which states the ioBroker has.
 - **Send all states again every (s)** - Every this many seconds each client gets the values of its subscriptions again, as on connect, even if they did not change. **Do not replay topics** and *Only retained values* apply, so a command is not executed again. A client that is still receiving the previous round is skipped. 0 (default) = off.
-- **On subscribe send** - What a client gets right after it subscribes to a topic: *All known values* (every value ioBroker has, the default), *Only retained values* (like other MQTT brokers: only values that were published with the "retain" flag or set in ioBroker, so a command that was sent without "retain" is not repeated every time the device reconnects) or *Nothing*. *Only retained values* applies to **Publish own states on connect** too. Up to version 9.3.0 this was the checkbox "Publish states on subscribe": on becomes *All known values*, off becomes *Nothing*.
+- **On subscribe send** - What a client gets right after it subscribes to a topic: *All known values* (every value ioBroker has), *Only retained values* (like other MQTT brokers, the default for new instances: only values that were published with the "retain" flag or set in ioBroker, so a command that was sent without "retain" is not repeated every time the device reconnects) or *Nothing*. *Only retained values* applies to **Publish own states on connect** too. Up to version 9.3.0 this was the checkbox "Publish states on subscribe": on becomes *All known values*, off becomes *Nothing*.
 - **Prefix for all topics** - if set, every sent topic will be prepended with this prefix, e.g., if prefix `iobroker/` all states will have names like `**iobroker**/mqtt/0/connected`
 - **Trace output for every message** - Debug outputs.
 - **Send states (ack=true) too** - Normally only the states/commands with `ack=false` will be sent to partner. If this flag is set, every state independent of ack will be sent to partner. 
@@ -123,7 +123,7 @@ and "Retain As Published".
 - **User** - if broker required authentication, define here the username.
 - **Password** - if the username is not empty, the password must be set. It can be empty.
 - **Password confirmation** - repeat here the password.
-- **MQTT version** - Protocol level used to connect to the broker: MQTT 3.1.1 (default), MQTT 5.0 or the legacy MQTT 3.1. If the broker refuses the selected version, the adapter logs a warning and falls back to MQTT 3.1.1.
+- **MQTT version** - Protocol level used to connect to the broker: MQTT 5.0 (default for new instances), MQTT 3.1.1 or the legacy MQTT 3.1. If the broker refuses the selected version, the adapter logs a warning and falls back to MQTT 3.1.1.
 - **Subscribe Patterns** - Subscribe by the pattern. See the chapter "Examples of using wildcards" to define the pattern. '#' to subscribe for all topics. `mqtt/0/#,javascript/#` to subscribe for states of `mqtt.0` and `javascript`. An empty field also subscribes to all topics. The topics are subscribed with the "Default QoS" of the instance; if the broker refuses a subscription, the log shows a warning
 - **Do not subscribe** - The adapter subscribes to nothing and only sends ioBroker states to the broker. Use it if ioBroker should only report values
 - **Publish only on change** - Store incoming messages only if the payload differs from the actual stored.
@@ -242,6 +242,9 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 -->
 
 ## Changelog
+### **WORK IN PROGRESS**
+- (@Schimi1983) New instances start with *Only retained values* for "On subscribe send" (like other MQTT brokers, so a command is not repeated on every reconnect) and, in client mode, with MQTT 5.0 (falls back to 3.1.1 if the broker does not support it). Existing instances keep their settings (#735)
+
 ### 9.4.0 (2026-12-10)
 - (@Schimi1983) Server mode: less CPU load with many states. Sending many values to an MQTT 5 client that is slow to confirm them no longer counts its whole queue for every message (20000 values took about 2 s before). A state without object is looked up in the database at most once a minute, no longer for every client and every change; a state of this instance is sent right away when its object is created
 - (@GermanBluefox, @Schimi1983) Server mode: a message that changes the type of its state (e.g. `x` after `1`) no longer gets overtaken by the next message of the topic. Before, `1`, `x`, `2` sent quickly one after the other were written and forwarded as `1`, `2`, `x`, so the state ended with the older value, and a burst on a new topic could make the type flip instead of becoming "mixed"

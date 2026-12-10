@@ -284,8 +284,8 @@
                     "type": "select",
                     "hidden": "data.type !== 'client'",
                     "options": [
-                        { "value": 4, "label": "MQTT 3.1.1 (default)" },
-                        { "value": 5, "label": "MQTT 5.0" },
+                        { "value": 5, "label": "MQTT 5.0 (default)" },
+                        { "value": 4, "label": "MQTT 3.1.1" },
                         { "value": 3, "label": "MQTT 3.1" }
                     ],
                     "label": "MQTT version",
