@@ -402,6 +402,133 @@ describe('MQTT server', function () {
         });
     }).timeout(3000);
 
+    it('MQTT server: A state without object is looked up once and sent once its object exists', () => {
+        let receiverClient: any;
+        const id = 'mqtt.0.noObject.yet';
+        const received: string[] = [];
+        let lookups = 0;
+        const getForeignObject = adapter.getForeignObject.bind(adapter);
+        adapter.getForeignObject = (objId: string, cb?: ioBroker.GetObjectCallback): void => {
+            if (objId === id) {
+                lookups++;
+            }
+            getForeignObject(objId, cb);
+        };
+        const state = (val: number): ioBroker.State => ({
+            val,
+            ack: true,
+            ts: Date.now(),
+            lc: Date.now(),
+            from: 'system.adapter.test.0',
+            q: 0,
+        });
+
+        return new Promise<void>(resolve => {
+            receiverClient = new Client(
+                isConnected => {
+                    if (isConnected) {
+                        receiverClient.subscribe('noObject/#', { qos: 0 });
+                        setTimeout(() => resolve(), 200);
+                    }
+                },
+                (topic: string) => received.push(topic),
+                { url: `127.0.0.1:${port}`, clean: true, clientId: 'noObjectClient', resubscribe: false },
+            );
+        })
+            .then(async () => {
+                // the subscription itself may look at the object, only the state changes count here
+                lookups = 0;
+                for (let i = 1; i <= 3; i++) {
+                    server.onStateChange(id, state(i));
+                    await new Promise(resolve => setTimeout(resolve, 50));
+                }
+                assert.strictEqual(lookups, 1, 'a state without object must be looked up only once');
+                assert.deepStrictEqual(received, [], 'without object there is no topic to send');
+
+                await adapter.setForeignObjectAsync(id, {
+                    type: 'state',
+                    common: { name: id, type: 'number', role: 'value', read: true, write: true },
+                    native: {},
+                });
+                server.onObjectChanged(id);
+                server.onStateChange(id, state(4));
+                await new Promise(resolve => setTimeout(resolve, 200));
+                assert.deepStrictEqual(received, ['noObject/yet'], 'once the object exists, the value has to be sent');
+            })
+            .finally(() => {
+                adapter.getForeignObject = getForeignObject;
+                receiverClient.destroy();
+            });
+    }).timeout(3000);
+
+    it('MQTT server: A foreign state without object is looked up again after a while', () => {
+        // Only the objects of the own namespace are subscribed, so onObjectChanged() is never
+        // called for this state: its object has to be found by looking it up again later.
+        let receiverClient: any;
+        const id = 'javascript.0.noObject.yet';
+        const received: string[] = [];
+        let lookups = 0;
+        const getForeignObject = adapter.getForeignObject.bind(adapter);
+        adapter.getForeignObject = (objId: string, cb?: ioBroker.GetObjectCallback): void => {
+            if (objId === id) {
+                lookups++;
+            }
+            getForeignObject(objId, cb);
+        };
+        const state = (val: number): ioBroker.State => ({
+            val,
+            ack: true,
+            ts: Date.now(),
+            lc: Date.now(),
+            from: 'system.adapter.test.0',
+            q: 0,
+        });
+        const change = async (val: number): Promise<void> => {
+            server.onStateChange(id, state(val));
+            await new Promise(resolve => setTimeout(resolve, 50));
+        };
+
+        return new Promise<void>(resolve => {
+            receiverClient = new Client(
+                isConnected => {
+                    if (isConnected) {
+                        receiverClient.subscribe('javascript/0/noObject/#', { qos: 0 });
+                        setTimeout(() => resolve(), 200);
+                    }
+                },
+                (topic: string) => received.push(topic),
+                { url: `127.0.0.1:${port}`, clean: true, clientId: 'noObjectForeign', resubscribe: false },
+            );
+        })
+            .then(async () => {
+                lookups = 0;
+                await change(1);
+                await change(2);
+                assert.strictEqual(lookups, 1, 'a state without object must be looked up only once');
+
+                await adapter.setForeignObjectAsync(id, {
+                    type: 'state',
+                    common: { name: id, type: 'number', role: 'value', read: true, write: true },
+                    native: {},
+                });
+                await change(3);
+                assert.strictEqual(lookups, 1, 'not looked up again right away');
+                assert.deepStrictEqual(received, []);
+
+                // a minute later
+                const missed: Map<string, number> = server.idsWithoutObject;
+                missed.set(id, missed.get(id)! - 61000);
+                await change(4);
+                await new Promise(resolve => setTimeout(resolve, 150));
+                assert.strictEqual(lookups, 2, 'looked up again after a while');
+                assert.deepStrictEqual(received, ['javascript/0/noObject/yet'], 'then the value has to be sent');
+            })
+            .finally(() => {
+                adapter.getForeignObject = getForeignObject;
+                receiverClient.destroy();
+            });
+    }).timeout(3000);
+
     it('MQTT server: Binary topic payload is stored as a file and the state holds the URL', () => {
         let emitterClient: any;
         const topic = 'binimg';

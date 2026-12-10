@@ -167,6 +167,12 @@ const RETAINED_FILE = 'retained.json';
 const RETAINED_SAVE_DELAY = 10000;
 
 /**
+ * A state without object is looked up again at most this often (ms). Only the objects of the own
+ * namespace are subscribed, so for any other state this is how its object is found once it exists.
+ */
+const NO_OBJECT_RETRY = 60000;
+
+/**
  * Why a message is sent to a client.
  *
  * `retained` means it is the value the broker already had and delivers because a subscription was
@@ -213,6 +219,11 @@ export default class MQTTServer {
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
+    /**
+     * States in the publish mask that have no object, with the time of the last lookup: not looked
+     * up again for every client and change, but only after NO_OBJECT_RETRY
+     */
+    private readonly idsWithoutObject = new Map<string, number>();
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
     private readonly resolvedTopics: Record<MqttTopic, true> = {};
@@ -459,6 +470,16 @@ export default class MQTTServer {
                 */
             });
         }
+    }
+
+    /**
+     * A state that had no object can be sent right away once its object exists. Only called for the
+     * objects of the own namespace (the only ones subscribed), others are found by NO_OBJECT_RETRY.
+     *
+     * @param id ID of the created or changed object
+     */
+    onObjectChanged(id: string): void {
+        this.idsWithoutObject.delete(id);
     }
 
     /**
@@ -992,7 +1013,7 @@ export default class MQTTServer {
         client._messages ||= [];
 
         const limit = client._receiveMaximum;
-        if (limit && this.inFlightCount(client) >= limit) {
+        if (limit && !this.hasFreeSlot(client, limit)) {
             client._pendingMessages ||= [];
             client._pendingMessages.push(message);
             this.adapter.log.debug(
@@ -1014,7 +1035,29 @@ export default class MQTTServer {
      * @returns The number of messages in flight
      */
     private inFlightCount(client: MqttClientConnection): number {
-        return client._messages?.filter(message => message.cmd === 'publish').length ?? 0;
+        let count = 0;
+        for (const message of client._messages ?? []) {
+            if (message.cmd === 'publish') {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * Whether the client's receive maximum allows one more QoS 1/2 message.
+     *
+     * Every entry of the queue counts at most once, so a queue shorter than the limit cannot have
+     * reached it. That spares counting the queue for every message: MQTT 5 clients announce 65535
+     * unless they say otherwise, and counting made sending n states to a slow client cost O(n²),
+     * about 2 s for 20000 states.
+     *
+     * @param client The receiving client
+     * @param limit The client's receive maximum
+     * @returns Whether a message may be sent now
+     */
+    private hasFreeSlot(client: MqttClientConnection, limit: number): boolean {
+        return (client._messages?.length ?? 0) < limit || this.inFlightCount(client) < limit;
     }
 
     /**
@@ -1028,7 +1071,7 @@ export default class MQTTServer {
             return;
         }
 
-        while (client._pendingMessages.length && this.inFlightCount(client) < limit) {
+        while (client._pendingMessages.length && this.hasFreeSlot(client, limit)) {
             const message = client._pendingMessages.shift()!;
             if (message.expiresAt && message.expiresAt <= Date.now()) {
                 this.adapter.log.debug(`Client [${client.id}] Queued message for "${message.topic}" expired`);
@@ -1270,15 +1313,29 @@ export default class MQTTServer {
         delivery: MessageDelivery = 'live',
     ): void {
         if (!this.id2topic[id]) {
+            // Without an object there is no topic. Looking it up again for every client and every
+            // change of such a state only costs database requests, see onObjectChanged().
+            const missed = this.idsWithoutObject.get(id);
+            if (missed !== undefined && Date.now() - missed < NO_OBJECT_RETRY) {
+                cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
+                return;
+            }
             void this.adapter.getForeignObject(id, (err, obj) => {
                 if (err) {
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (err: ${err})`);
                     return;
                 }
                 if (!obj) {
+                    if (!this.idsWithoutObject.has(id)) {
+                        this.adapter.log.debug(
+                            `State "${id}" has no object, it is not sent until the object exists (checked again every ${NO_OBJECT_RETRY / 1000} s)`,
+                        );
+                    }
+                    this.idsWithoutObject.set(id, Date.now());
                     cb(`Client [${client.id}] Cannot resolve topic name for ID: ${id} (object not found)`);
                     return;
                 }
+                this.idsWithoutObject.delete(id);
                 if (!obj._id) {
                     cb(
                         `Client [${client.id}] Cannot resolve topic name for ID: ${id} (object has no id): ${JSON.stringify(obj)}`,
