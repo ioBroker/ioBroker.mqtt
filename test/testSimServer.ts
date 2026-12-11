@@ -4835,3 +4835,37 @@ describe('MQTT server: no new timers while unloading', function () {
         assert.deepStrictEqual(late, [], 'no adapter timer may be started while unloading');
     });
 });
+
+// "Value from JSON attribute" (#458): `{"value": 21.5}` is stored as the number 21.5
+describe('MQTT server: value from a JSON attribute', function () {
+    this.timeout(10000);
+
+    it('MQTT server: stores the value of the attribute with its type', async () => {
+        const suitePort = ++port;
+        const adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true });
+        (adapter.config as any).jsonValueAttribute = 'value';
+        const server = new Server(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const emitter = new Client(null, null, {
+            url: `127.0.0.1:${suitePort}`,
+            clean: true,
+            clientId: 'jsonValueClient',
+            resubscribe: false,
+        });
+        await new Promise(resolve => setTimeout(resolve, 500));
+        emitter.publish('victron/temperature', '{"value": 21.5}', 0, () => {});
+        emitter.publish('victron/other', '{"other": 1}', 0, () => {});
+        await new Promise(resolve => setTimeout(resolve, 800));
+
+        const state = await adapter.getForeignStateAsync('mqtt.0.victron.temperature');
+        const obj = await adapter.getForeignObjectAsync('mqtt.0.victron.temperature');
+        const other = await adapter.getForeignStateAsync('mqtt.0.victron.other');
+        emitter.destroy();
+        await new Promise<void>(resolve => server.destroy(() => resolve()));
+
+        assert.strictEqual(state?.val, 21.5);
+        assert.strictEqual((obj as ioBroker.StateObject)?.common.type, 'number');
+        assert.strictEqual(other?.val, '{"other": 1}', 'a payload without the attribute is stored as before');
+    });
+});

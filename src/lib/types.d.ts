@@ -77,6 +77,8 @@ export interface MqttAdapterConfig {
     removeClientsAfterDays: number;
     parseCharCodes: boolean;
     payloadParsing: PayloadParsing;
+    /** Take the value of this attribute from a JSON payload, e.g. "value" (#458); empty = off */
+    jsonValueAttribute?: string;
     dotToUnderscore: boolean;
     doNotSubscribeOwnStates: boolean;
     noEchoInterval: number;

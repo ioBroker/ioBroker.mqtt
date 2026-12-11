@@ -200,6 +200,13 @@ For MQTT topics, if you want to subscribe to all Finals topics, you can use the 
 
 `Sport/+/Finals`
 
+### Values inside JSON
+Some devices send a value wrapped in JSON, e.g. `{"value": 21.5}` instead of `21.5`. Then the state contains the whole JSON text. Enter the name of the attribute in **Value from JSON attribute** (here: `value`), and only `21.5` is stored, as a number. This works in server and client mode and for every topic of the instance.
+
+- A message without this attribute is stored as before.
+- If the attribute is `null`, an object or a list, the whole message is stored as before.
+- Empty (the default) switches it off. With **Interpretation of the received payload** set to *None* it is not used.
+
 ### Binary messages
 Binary states were **removed in v7.0.1** (breaking change), because binary states are no longer supported by the ioBroker js-controller. The former *"All new topics will be processed as binary"* option and the `common.type = "file"` handling no longer have any effect.
 
@@ -244,6 +251,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 ## Changelog
 ### **WORK IN PROGRESS**
 - (@Schimi1983) Server mode: no more warnings "setTimeout called, but adapter is shutting down" when the instance stops while devices are connected
+- (@Schimi1983) New setting "Value from JSON attribute": for devices that send e.g. `{"value": 21.5}`, only the value of this attribute is stored (empty = off, the default) (#458)
 - (@Schimi1983) New instances start with *Only retained values* for "On subscribe send" (like other MQTT brokers, so a command is not repeated on every reconnect) and, in client mode, with MQTT 5.0 (falls back to 3.1.1 if the broker does not support it). Existing instances keep their settings (#735)
 
 ### 9.4.0 (2026-12-10)

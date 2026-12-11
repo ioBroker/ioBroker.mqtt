@@ -111,5 +111,7 @@
     "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Лише надсилати стани ioBroker брокеру й нічого не отримувати. Порожнє поле шаблонів підписується на всі топіки.",
     "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Режим клієнта: сертифікат цього клієнта та його закритий ключ потрібні, лише якщо брокер вимагає клієнтський сертифікат (наприклад, mosquitto з \"require_certificate true\"). Ланцюжок сертифікатів надсилається разом із ним. В інших випадках залиште поля порожніми.",
     "Send all states again every (s):": "Повторно надсилати всі стани кожні (с)",
-    "republishInterval_help": "Повторно надсилає всі стани з маски публікації з цим інтервалом у секундах, навіть якщо вони не змінилися (режим сервера: кожному клієнту значення його підписок, як під час підключення; \"Do not replay topics\" не надсилаються). 0 = вимкнено"
+    "republishInterval_help": "Повторно надсилає всі стани з маски публікації з цим інтервалом у секундах, навіть якщо вони не змінилися (режим сервера: кожному клієнту значення його підписок, як під час підключення; \"Do not replay topics\" не надсилаються). 0 = вимкнено",
+    "Value from JSON attribute": "Значення з атрибута JSON",
+    "jsonValueAttribute_help": "Деякі пристрої надсилають {\"value\": 123} замість 123. Вкажіть назву атрибута (тут: value), щоб зберігати лише його значення. Порожньо = вимкнено, повідомлення зберігається повністю, як раніше."
 }

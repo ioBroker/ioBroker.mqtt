@@ -546,6 +546,7 @@ export function convertMessage(
     parseCharCodes: boolean,
     payloadParsing: PayloadParsing = 'full',
     clientID?: MqttClientID,
+    jsonValueAttribute = '',
 ):
     | { message: string | number | boolean | Record<string, any>; isStateObject: false }
     | { message: ioBroker.State; isStateObject: true } {
@@ -583,6 +584,28 @@ export function convertMessage(
     // option and is still applied above, because its result is a string too.
     if (payloadParsing === 'none') {
         return { message, isStateObject: false };
+    }
+
+    // Devices like Victron send `{"value": 123}` instead of `123` (#458): with the attribute set,
+    // its value is taken and converted like a plain payload. A payload without it stays as it was.
+    const attribute = jsonValueAttribute.trim();
+    if (attribute && type === 'string' && message[0] === '{') {
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(message);
+        } catch {
+            parsed = undefined;
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && attribute in parsed) {
+            const value = (parsed as Record<string, unknown>)[attribute];
+            if (typeof value === 'number' || typeof value === 'boolean') {
+                return { message: value, isStateObject: false };
+            }
+            if (typeof value === 'string') {
+                return convertMessage(topic, value, adapter, false, payloadParsing, clientID);
+            }
+            // null, an object or an array: the whole JSON payload is kept, as without the setting
+        }
     }
 
     if (type === 'string') {
