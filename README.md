@@ -243,6 +243,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (@Schimi1983) Server mode: no more warnings "setTimeout called, but adapter is shutting down" when the instance stops while devices are connected
 - (@Schimi1983) New instances start with *Only retained values* for "On subscribe send" (like other MQTT brokers, so a command is not repeated on every reconnect) and, in client mode, with MQTT 5.0 (falls back to 3.1.1 if the broker does not support it). Existing instances keep their settings (#735)
 
 ### 9.4.0 (2026-12-10)
