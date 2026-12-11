@@ -246,6 +246,8 @@ export default class MQTTServer {
     // Wills whose "Will Delay Interval" has not passed yet, keyed by client id. A client that comes
     // back within the delay cancels its own will (MQTT-5.0 3.1.3.2.2).
     private readonly delayedWills: Record<string, ioBroker.Timeout | undefined> = {};
+    /** Set by destroy(): the adapter is unloading and refuses new timers */
+    private unloading = false;
     // When the value of a state stops being deliverable, from the MQTT 5 "Message Expiry Interval"
     // of the publish that produced it (MQTT-5.0 3.3.2.3.3). Absent means it never expires.
     private readonly messageExpiry: Record<string, number> = {};
@@ -352,6 +354,10 @@ export default class MQTTServer {
     }
 
     destroy(cb?: () => void): void {
+        // Closing the connections below runs their close handlers. They must not start new timers
+        // of the adapter any more: it is unloading and only logs "setTimeout called, but adapter is
+        // shutting down" for each of them.
+        this.unloading = true;
         if (this.resendTimer) {
             this.adapter.clearInterval(this.resendTimer);
             this.resendTimer = null;
@@ -663,6 +669,9 @@ export default class MQTTServer {
         if (this.updateClientsTimeout) {
             this.adapter.clearTimeout(this.updateClientsTimeout);
             this.updateClientsTimeout = undefined;
+        }
+        if (this.unloading) {
+            return;
         }
         this.updateClientsRestart = false;
         this.updateClientsTimeout = this.adapter.setTimeout(() => {
@@ -1659,6 +1668,11 @@ export default class MQTTServer {
     }
 
     private scheduleRetainSave(): void {
+        if (this.unloading) {
+            // no timer any more: a change from a closing connection (e.g. its will) is written at once
+            void this.saveRetainFlags();
+            return;
+        }
         this.retainedSaveTimer ||= this.adapter.setTimeout(() => {
             this.retainedSaveTimer = null;
             void this.saveRetainFlags();
@@ -2658,6 +2672,10 @@ export default class MQTTServer {
             return;
         }
 
+        if (this.unloading) {
+            // a delayed will would be cleared right away by destroy(), so it is not scheduled at all
+            return;
+        }
         this.adapter.log.debug(`Client [${client.id}] will is delayed by ${delay} seconds`);
         if (this.delayedWills[client.id]) {
             this.adapter.clearTimeout(this.delayedWills[client.id]);

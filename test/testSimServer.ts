@@ -4790,3 +4790,48 @@ describe('MQTT server: send all states again periodically (#371)', function () {
         assert.ok(!seen.includes('rp/command'), 'a "Do not replay topic" is not sent again');
     });
 });
+
+// Unloading closes the open connections. Their close handlers must not start new timers of the
+// adapter: js-controller refuses them then and logs "setTimeout called, but adapter is shutting down".
+describe('MQTT server: no new timers while unloading', function () {
+    const mqtt = require('mqtt');
+    this.timeout(10000);
+
+    it('MQTT server: closing the connections on destroy starts no timer of the adapter', async () => {
+        const suitePort = ++port;
+        const adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true });
+        const server = new Server(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+            clientId: 'unloadClient',
+            clean: true,
+            reconnectPeriod: 0,
+            protocolVersion: 5,
+            will: { topic: 'unload/will', payload: 'gone', qos: 0, retain: true, properties: { willDelayInterval: 5 } },
+            properties: { sessionExpiryInterval: 60 },
+        });
+        await new Promise<void>((resolve, reject) => {
+            client.on('connect', () => resolve());
+            client.on('error', reject);
+        });
+        await new Promise(resolve => setTimeout(resolve, 1500)); // let the client object update run
+
+        const late: string[] = [];
+        const setTimeoutOfAdapter = adapter.setTimeout.bind(adapter);
+        let unloading = false;
+        adapter.setTimeout = (func: (...args: any[]) => void, time: number, ...args: any[]): NodeJS.Timeout => {
+            if (unloading) {
+                late.push(new Error().stack!.split('\n')[2].trim());
+            }
+            return setTimeoutOfAdapter(func, time, ...args);
+        };
+
+        unloading = true;
+        await new Promise<void>(resolve => server.destroy(() => resolve()));
+        await new Promise(resolve => setTimeout(resolve, 500)); // close handlers run after the sockets are gone
+        client.end(true);
+
+        assert.deepStrictEqual(late, [], 'no adapter timer may be started while unloading');
+    });
+});
