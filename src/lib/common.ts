@@ -782,3 +782,73 @@ export function parsePublishMask(mask: string | undefined): {
     }
     return { patterns, exclusions };
 }
+
+/** A topic from the setting "Create topics at start" (#402) */
+export interface CreateTopicEntry {
+    topic?: string;
+    type?: string;
+}
+
+const CREATE_TOPIC_TYPES: ioBroker.CommonType[] = ['string', 'number', 'boolean', 'mixed'];
+
+/**
+ * Creates the states of the topics from the setting "Create topics at start" (#402), so that a
+ * topic can be written to before anything was received on it. An existing object is never
+ * changed, and no value is written.
+ *
+ * @param adapter The adapter instance
+ * @param entries The rows of the table
+ * @param prefix Configured topic prefix
+ * @param dotToUnderscore Whether dots in topic names are replaced by underscores
+ * @param verifiedObjects Cache of the parent objects that already exist
+ * @returns The IDs of the states that were created
+ */
+export async function createConfiguredTopics(
+    adapter: ioBroker.Adapter,
+    entries: CreateTopicEntry[] | undefined,
+    prefix: string,
+    dotToUnderscore: boolean | undefined,
+    verifiedObjects: Record<string, boolean>,
+): Promise<string[]> {
+    const created: string[] = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+        const topic = (entry?.topic || '').trim().replace(/^\/+|\/+$/g, '');
+        if (!topic) {
+            continue;
+        }
+        if (/[+#*]/.test(topic)) {
+            adapter.log.warn(`Create topics at start: "${topic}" contains a wildcard and is skipped`);
+            continue;
+        }
+        const id = `${adapter.namespace}.${convertTopic2id(topic, false, prefix, adapter.namespace, dotToUnderscore)}`;
+        const type = CREATE_TOPIC_TYPES.includes(entry.type as ioBroker.CommonType)
+            ? (entry.type as ioBroker.CommonType)
+            : 'mixed';
+        try {
+            const existing = await adapter.getForeignObjectAsync(id);
+            if (existing && !(existing.type === 'folder' && existing.native?.autocreated)) {
+                continue;
+            }
+            await adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: {
+                    name: topic,
+                    type,
+                    role: 'state',
+                    read: true,
+                    write: true,
+                    desc: 'created from the settings',
+                },
+                native: { topic },
+            });
+            await ensureObjectStructure(adapter, id, verifiedObjects);
+            created.push(id);
+        } catch (err) {
+            adapter.log.warn(`Create topics at start: cannot create "${id}": ${(err as Error).message}`);
+        }
+    }
+    if (created.length) {
+        adapter.log.info(`Created ${created.length} state(s) from "Create topics at start"`);
+    }
+    return created;
+}

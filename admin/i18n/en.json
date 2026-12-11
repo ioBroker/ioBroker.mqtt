@@ -113,5 +113,13 @@
   "Send all states again every (s):": "Send all states again every (s)",
   "republishInterval_help": "Sends all states of the publish mask again at this interval in seconds, even if they did not change (server mode: to every client the values of its subscriptions, as on connect; \"Do not replay topics\" are not sent). 0 = off",
   "Value from JSON attribute": "Value from JSON attribute",
-  "jsonValueAttribute_help": "Some devices send {\"value\": 123} instead of 123. Enter the name of the attribute (here: value) to store only its value. Empty = off, the whole message is stored as before."
+  "jsonValueAttribute_help": "Some devices send {\"value\": 123} instead of 123. Enter the name of the attribute (here: value) to store only its value. Empty = off, the whole message is stored as before.",
+  "Create topics at start": "Create topics at start",
+  "createTopics_help": "Topics you want to send to, although nothing has been received on them yet (e.g. a command topic of a device). The adapter creates their states when it starts. Existing states are not changed. Write the topic like a device does, e.g. shellies/plug1/relay/0/command.",
+  "Topic": "Topic",
+  "Type": "Type",
+  "Any": "Any",
+  "Number": "Number",
+  "True/false": "True/false",
+  "Text": "Text"
 }

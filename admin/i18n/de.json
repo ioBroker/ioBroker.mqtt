@@ -113,5 +113,13 @@
     "Send all states again every (s):": "Alle States regelmäßig erneut senden (s)",
     "republishInterval_help": "Sendet alle States der Publish-Maske in diesem Intervall (Sekunden) erneut, auch wenn sie sich nicht geändert haben (Server-Modus: jedem Client die Werte seiner Abonnements, wie beim Verbinden; \"Do not replay topics\" werden nicht gesendet). 0 = aus",
     "Value from JSON attribute": "Wert aus JSON-Attribut",
-    "jsonValueAttribute_help": "Manche Geräte senden {\"value\": 123} statt 123. Hier den Namen des Attributs eintragen (hier: value), dann wird nur dessen Wert gespeichert. Leer = aus, die ganze Nachricht wird wie bisher gespeichert."
+    "jsonValueAttribute_help": "Manche Geräte senden {\"value\": 123} statt 123. Hier den Namen des Attributs eintragen (hier: value), dann wird nur dessen Wert gespeichert. Leer = aus, die ganze Nachricht wird wie bisher gespeichert.",
+    "Create topics at start": "Topics beim Start anlegen",
+    "createTopics_help": "Topics, auf die du senden willst, obwohl darauf noch nichts empfangen wurde (z. B. das Befehls-Topic eines Geräts). Der Adapter legt beim Start die Datenpunkte dafür an. Vorhandene Datenpunkte bleiben unverändert. Das Topic so eintragen, wie das Gerät es verwendet, z. B. shellies/plug1/relay/0/command.",
+    "Topic": "Topic",
+    "Type": "Typ",
+    "Any": "Beliebig",
+    "Number": "Zahl",
+    "True/false": "Wahr/Falsch",
+    "Text": "Text"
 }

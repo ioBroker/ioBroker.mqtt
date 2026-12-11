@@ -113,5 +113,13 @@
     "Send all states again every (s):": "Wysyłaj ponownie wszystkie stany co (s)",
     "republishInterval_help": "Wysyła ponownie wszystkie stany z maski publikacji w tym odstępie (w sekundach), nawet jeśli się nie zmieniły (tryb serwera: każdemu klientowi wartości jego subskrypcji, jak przy połączeniu; \"Do not replay topics\" nie są wysyłane). 0 = wyłączone",
     "Value from JSON attribute": "Wartość z atrybutu JSON",
-    "jsonValueAttribute_help": "Niektóre urządzenia wysyłają {\"value\": 123} zamiast 123. Wpisz nazwę atrybutu (tutaj: value), aby zapisywać tylko jego wartość. Puste = wyłączone, cała wiadomość jest zapisywana jak dotąd."
+    "jsonValueAttribute_help": "Niektóre urządzenia wysyłają {\"value\": 123} zamiast 123. Wpisz nazwę atrybutu (tutaj: value), aby zapisywać tylko jego wartość. Puste = wyłączone, cała wiadomość jest zapisywana jak dotąd.",
+    "Create topics at start": "Twórz tematy przy starcie",
+    "createTopics_help": "Tematy, na które chcesz wysyłać, choć nic jeszcze na nich nie odebrano (np. temat poleceń urządzenia). Adapter tworzy dla nich stany przy starcie. Istniejące stany nie są zmieniane. Wpisz temat tak, jak używa go urządzenie, np. shellies/plug1/relay/0/command.",
+    "Topic": "Temat",
+    "Type": "Typ",
+    "Any": "Dowolny",
+    "Number": "Liczba",
+    "True/false": "Prawda/fałsz",
+    "Text": "Tekst"
 }

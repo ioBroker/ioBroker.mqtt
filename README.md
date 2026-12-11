@@ -207,6 +207,12 @@ Some devices send a value wrapped in JSON, e.g. `{"value": 21.5}` instead of `21
 - If the attribute is `null`, an object or a list, the whole message is stored as before.
 - Empty (the default) switches it off. With **Interpretation of the received payload** set to *None* it is not used.
 
+### Create topics at start
+A state is normally created when the first message arrives on its topic. To **send** to a topic that never sends anything itself (e.g. the command topic of a device), add it to the table **Create topics at start** in the MQTT settings, with the topic as the device uses it (e.g. `shellies/plug1/relay/0/command`) and a type. The adapter creates the state when it starts; write a value to it, and it is sent on this topic.
+
+- An existing state is not changed, and no value is written.
+- Topics with wildcards (`+`, `#`) are skipped with a warning.
+
 ### Binary messages
 Binary states were **removed in v7.0.1** (breaking change), because binary states are no longer supported by the ioBroker js-controller. The former *"All new topics will be processed as binary"* option and the `common.type = "file"` handling no longer have any effect.
 
@@ -252,6 +258,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 ### **WORK IN PROGRESS**
 - (@Schimi1983) Server mode: no more warnings "setTimeout called, but adapter is shutting down" when the instance stops while devices are connected
 - (@Schimi1983) New setting "Value from JSON attribute": for devices that send e.g. `{"value": 21.5}`, only the value of this attribute is stored (empty = off, the default) (#458)
+- (@Schimi1983) New table "Create topics at start": the states of these topics are created when the instance starts, so a command topic can be written to before anything was received on it (#402)
 - (@Schimi1983) New instances start with *Only retained values* for "On subscribe send" (like other MQTT brokers, so a command is not repeated on every reconnect) and, in client mode, with MQTT 5.0 (falls back to 3.1.1 if the broker does not support it). Existing instances keep their settings (#735)
 
 ### 9.4.0 (2026-12-10)

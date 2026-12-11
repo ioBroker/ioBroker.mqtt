@@ -82,5 +82,7 @@ export interface MqttAdapterConfig {
     dotToUnderscore: boolean;
     doNotSubscribeOwnStates: boolean;
     noEchoInterval: number;
+    /** Topics whose states are created at start (#402) */
+    createTopics?: { topic?: string; type?: string }[];
     certificates?: ioBroker.Certificates;
 }

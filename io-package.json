@@ -435,7 +435,8 @@
     "jsonValueAttribute": "",
     "dotToUnderscore": false,
     "doNotSubscribeOwnStates": false,
-    "noEchoInterval": 2000
+    "noEchoInterval": 2000,
+    "createTopics": []
   },
   "objects": [],
   "instanceObjects": [

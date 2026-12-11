@@ -113,5 +113,13 @@
     "Send all states again every (s):": "每隔 (秒) 重新发送所有状态",
     "republishInterval_help": "按此间隔（秒）重新发送发布掩码中的所有状态，即使它们没有变化（服务器模式：向每个客户端发送其订阅的值，与连接时相同；\"Do not replay topics\" 不会发送）。0 = 关闭",
     "Value from JSON attribute": "从 JSON 属性取值",
-    "jsonValueAttribute_help": "有些设备发送 {\"value\": 123} 而不是 123。在此输入属性名称（此处为 value），只保存其值。留空 = 关闭，整条消息照旧保存。"
+    "jsonValueAttribute_help": "有些设备发送 {\"value\": 123} 而不是 123。在此输入属性名称（此处为 value），只保存其值。留空 = 关闭，整条消息照旧保存。",
+    "Create topics at start": "启动时创建主题",
+    "createTopics_help": "要发送但尚未收到过任何消息的主题（例如设备的命令主题）。适配器启动时为其创建状态。已有状态不会被修改。按设备使用的方式填写主题，例如 shellies/plug1/relay/0/command。",
+    "Topic": "主题",
+    "Type": "类型",
+    "Any": "任意",
+    "Number": "数字",
+    "True/false": "真/假",
+    "Text": "文本"
 }

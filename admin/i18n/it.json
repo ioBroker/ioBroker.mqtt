@@ -113,5 +113,13 @@
     "Send all states again every (s):": "Inviare di nuovo tutti gli stati ogni (s)",
     "republishInterval_help": "Invia di nuovo tutti gli stati della maschera di pubblicazione a questo intervallo in secondi, anche se non sono cambiati (modalità server: a ogni client i valori delle sue sottoscrizioni, come alla connessione; i \"Do not replay topics\" non vengono inviati). 0 = disattivato",
     "Value from JSON attribute": "Valore dall'attributo JSON",
-    "jsonValueAttribute_help": "Alcuni dispositivi inviano {\"value\": 123} invece di 123. Inserire il nome dell'attributo (qui: value) per salvare solo il suo valore. Vuoto = disattivato, l'intero messaggio viene salvato come prima."
+    "jsonValueAttribute_help": "Alcuni dispositivi inviano {\"value\": 123} invece di 123. Inserire il nome dell'attributo (qui: value) per salvare solo il suo valore. Vuoto = disattivato, l'intero messaggio viene salvato come prima.",
+    "Create topics at start": "Crea topic all'avvio",
+    "createTopics_help": "Topic a cui vuoi inviare anche se non è ancora stato ricevuto nulla (ad es. il topic di comando di un dispositivo). L'adattatore crea gli stati all'avvio. Gli stati esistenti non vengono modificati. Scrivi il topic come lo usa il dispositivo, ad es. shellies/plug1/relay/0/command.",
+    "Topic": "Topic",
+    "Type": "Tipo",
+    "Any": "Qualsiasi",
+    "Number": "Numero",
+    "True/false": "Vero/falso",
+    "Text": "Testo"
 }

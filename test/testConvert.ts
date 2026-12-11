@@ -19,7 +19,9 @@ const {
     publishOnSubscribeFix,
     clientCertificateOptions,
     parsePublishMask,
+    createConfiguredTopics,
 } = require('../build/lib/common');
+import AdapterSim from './lib/adapterSim';
 
 // Minimal adapter stub – convertMessage only uses `log` (for the invalid-JSON debug branch).
 const adapter = {
@@ -660,5 +662,68 @@ describe('parsePublishMask (#157)', () => {
     it('takes characters that are special in regular expressions literally', () => {
         assert.ok(excluded('!a.(b).c', 'a.(b).c'));
         assert.ok(!excluded('!a.(b).c', 'a.b.c'));
+    });
+});
+
+describe('createConfiguredTopics (#402)', () => {
+    it('creates the states of the topics with their type and the folders above', async () => {
+        const sim = new AdapterSim();
+        const created = await createConfiguredTopics(
+            sim,
+            [
+                { topic: 'shellies/plug1/relay/0/command', type: 'string' },
+                { topic: '/cmnd/power/', type: 'boolean' },
+                { topic: 'dimmer/level', type: 'unknown' },
+            ],
+            '',
+            false,
+            {},
+        );
+        assert.deepStrictEqual(created, [
+            'mqtt.0.shellies.plug1.relay.0.command',
+            'mqtt.0.cmnd.power',
+            'mqtt.0.dimmer.level',
+        ]);
+        const obj = (await sim.getForeignObjectAsync('mqtt.0.shellies.plug1.relay.0.command')) as ioBroker.StateObject;
+        assert.strictEqual(obj.type, 'state');
+        assert.strictEqual(obj.common.type, 'string');
+        assert.strictEqual(obj.common.write, true);
+        assert.strictEqual(obj.native.topic, 'shellies/plug1/relay/0/command');
+        assert.strictEqual(
+            ((await sim.getForeignObjectAsync('mqtt.0.cmnd.power')) as ioBroker.StateObject).common.type,
+            'boolean',
+        );
+        assert.strictEqual(
+            ((await sim.getForeignObjectAsync('mqtt.0.dimmer.level')) as ioBroker.StateObject).common.type,
+            'mixed',
+            'an unknown type becomes "mixed"',
+        );
+        assert.strictEqual((await sim.getForeignObjectAsync('mqtt.0.shellies.plug1'))?.type, 'folder');
+        assert.strictEqual(await sim.getForeignStateAsync('mqtt.0.cmnd.power'), undefined, 'no value is written');
+    });
+
+    it('does not touch an existing state, skips wildcards and empty rows', async () => {
+        const sim = new AdapterSim();
+        await sim.setForeignObjectAsync('mqtt.0.existing', {
+            type: 'state',
+            common: { name: 'mine', type: 'number', role: 'value', read: true, write: false },
+            native: {},
+        });
+        const created = await createConfiguredTopics(
+            sim,
+            [{ topic: 'existing', type: 'string' }, { topic: 'a/+/b' }, { topic: 'a/#' }, { topic: '  ' }, {}],
+            '',
+            false,
+            {},
+        );
+        assert.deepStrictEqual(created, []);
+        const obj = (await sim.getForeignObjectAsync('mqtt.0.existing')) as ioBroker.StateObject;
+        assert.strictEqual(obj.common.name, 'mine');
+        assert.strictEqual(obj.common.type, 'number');
+    });
+
+    it('does nothing without entries', async () => {
+        const sim = new AdapterSim();
+        assert.deepStrictEqual(await createConfiguredTopics(sim, undefined, '', false, {}), []);
     });
 });
