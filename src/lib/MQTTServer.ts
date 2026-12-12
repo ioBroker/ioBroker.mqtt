@@ -28,8 +28,7 @@ import { createServer as createHttpServer, type Server as HttpServer } from 'nod
 import { createServer as createTlsServer, type Server as TlsServer } from 'node:tls';
 import { createServer as createNetServer, type Server as NetServer } from 'node:net';
 import { randomBytes } from 'node:crypto';
-import { Server as WsServer } from 'ws';
-import wsStream from 'websocket-stream';
+import { Server as WsServer, createWebSocketStream } from 'ws';
 
 // We cannot export it from @iobroker/adapter-core as this file is used in tests
 enum EXIT_CODES {
@@ -2912,7 +2911,7 @@ export default class MQTTServer {
                 // the next failure of this address is worth a warning again
                 this.tlsErrorsLogged.delete(plainAddress(stream.remoteAddress) ?? '');
             }
-            const client = new MqttConnection(ws ? wsStream(stream) : stream) as MqttClientConnection;
+            const client = new MqttConnection(ws ? createWebSocketStream(stream) : stream) as MqttClientConnection;
             this.connections.add(client);
 
             // Store unique connection identifier
