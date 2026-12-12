@@ -12,7 +12,6 @@ const node_tls_1 = require("node:tls");
 const node_net_1 = require("node:net");
 const node_crypto_1 = require("node:crypto");
 const ws_1 = require("ws");
-const websocket_stream_1 = __importDefault(require("websocket-stream"));
 // We cannot export it from @iobroker/adapter-core as this file is used in tests
 var EXIT_CODES;
 (function (EXIT_CODES) {
@@ -2278,7 +2277,7 @@ class MQTTServer {
                 // the next failure of this address is worth a warning again
                 this.tlsErrorsLogged.delete((0, common_1.plainAddress)(stream.remoteAddress) ?? '');
             }
-            const client = new MqttConnection_1.default(ws ? (0, websocket_stream_1.default)(stream) : stream);
+            const client = new MqttConnection_1.default(ws ? (0, ws_1.createWebSocketStream)(stream) : stream);
             this.connections.add(client);
             // Store unique connection identifier
             client.__secret = `${Date.now()}_${Math.round(Math.random() * 10000)}`;
