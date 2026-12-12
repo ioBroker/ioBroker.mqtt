@@ -636,6 +636,17 @@
                     "lg": 4,
                     "xl": 4
                 },
+                "jsonValueAttribute": {
+                    "type": "text",
+                    "label": "Value from JSON attribute",
+                    "tooltip": "jsonValueAttribute_help",
+                    "hidden": "data.payloadParsing === 'none'",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 6,
+                    "lg": 4,
+                    "xl": 4
+                },
                 "dotToUnderscore": {
                     "newLine": true,
                     "type": "checkbox",

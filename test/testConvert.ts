@@ -88,6 +88,45 @@ describe('Test convert version', function () {
         });
     });
 
+    describe('jsonValueAttribute (#458)', () => {
+        const convert = (
+            message: string,
+            attribute: string,
+            parsing: 'full' | 'noStateObjects' | 'none' = 'full',
+        ): ReturnType<typeof convertMessage> =>
+            convertMessage('data', message, adapter, false, parsing, undefined, attribute);
+
+        it('takes a number from the attribute', () => {
+            assert.deepStrictEqual(convert('{"value": 21.5}', 'value'), { message: 21.5, isStateObject: false });
+        });
+        it('takes a boolean from the attribute', () => {
+            assert.deepStrictEqual(convert('{"value": false}', 'value'), { message: false, isStateObject: false });
+        });
+        it('converts a string of the attribute like a plain payload', () => {
+            assert.deepStrictEqual(convert('{"value": "12,5"}', 'value'), { message: 12.5, isStateObject: false });
+            assert.deepStrictEqual(convert('{"value": "on"}', 'value'), { message: 'on', isStateObject: false });
+        });
+        it('keeps the whole payload without the attribute, with null, an object or an array', () => {
+            for (const message of ['{"other": 1}', '{"value": null}', '{"value": {"a": 1}}', '{"value": [1, 2]}']) {
+                assert.deepStrictEqual(convert(message, 'value'), { message, isStateObject: false });
+            }
+        });
+        it('changes nothing when empty, for invalid JSON and with "none"', () => {
+            assert.deepStrictEqual(convert('{"value": 1}', ''), { message: '{"value": 1}', isStateObject: false });
+            assert.deepStrictEqual(convert('{"value": 1', 'value'), { message: '{"value": 1', isStateObject: false });
+            assert.deepStrictEqual(convert('{"value": 1}', 'value', 'none'), {
+                message: '{"value": 1}',
+                isStateObject: false,
+            });
+        });
+        it('still takes over an ioBroker state object without the attribute', () => {
+            assert.deepStrictEqual(convert('{"val": 3, "ack": true}', 'value'), {
+                message: { val: 3, ack: true },
+                isStateObject: true,
+            });
+        });
+    });
+
     describe('payloadParsing', () => {
         const stateJson = '{"val":0,"ack":true}';
         const foreignJson = '{"event":"up","val":0}';

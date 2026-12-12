@@ -1097,6 +1097,8 @@ export default class MQTTClient {
                         this.adapter,
                         this.config.parseCharCodes,
                         this.config.payloadParsing,
+                        undefined,
+                        this.config.jsonValueAttribute,
                     );
 
                     this.topic2id[topic].message = parsedMessage;
@@ -1284,6 +1286,8 @@ export default class MQTTClient {
                     this.adapter,
                     this.config.parseCharCodes,
                     this.config.payloadParsing,
+                    undefined,
+                    this.config.jsonValueAttribute,
                 );
                 if (typeof parsedMessage.message === 'object') {
                     if (

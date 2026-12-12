@@ -111,5 +111,7 @@
     "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "仅向代理发送 ioBroker 状态，不接收任何内容。模式字段为空时订阅所有主题。",
     "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "客户端模式：此客户端的证书及其私钥，仅在代理要求客户端证书时需要（例如 mosquitto 设置了 \"require_certificate true\"）。链式证书会一并发送。否则请留空。",
     "Send all states again every (s):": "每隔 (秒) 重新发送所有状态",
-    "republishInterval_help": "按此间隔（秒）重新发送发布掩码中的所有状态，即使它们没有变化（服务器模式：向每个客户端发送其订阅的值，与连接时相同；\"Do not replay topics\" 不会发送）。0 = 关闭"
+    "republishInterval_help": "按此间隔（秒）重新发送发布掩码中的所有状态，即使它们没有变化（服务器模式：向每个客户端发送其订阅的值，与连接时相同；\"Do not replay topics\" 不会发送）。0 = 关闭",
+    "Value from JSON attribute": "从 JSON 属性取值",
+    "jsonValueAttribute_help": "有些设备发送 {\"value\": 123} 而不是 123。在此输入属性名称（此处为 value），只保存其值。留空 = 关闭，整条消息照旧保存。"
 }

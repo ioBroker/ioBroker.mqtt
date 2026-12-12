@@ -432,6 +432,7 @@
     "removeClientsAfterDays": 7,
     "parseCharCodes": false,
     "payloadParsing": "full",
+    "jsonValueAttribute": "",
     "dotToUnderscore": false,
     "doNotSubscribeOwnStates": false,
     "noEchoInterval": 2000

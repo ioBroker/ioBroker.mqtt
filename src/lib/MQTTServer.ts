@@ -2000,7 +2000,15 @@ export default class MQTTServer {
         // a valid ioBroker state object yields 'mixed'.
         const parsedForType = deleted
             ? { message: null, isStateObject: false as const }
-            : convertMessage(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing);
+            : convertMessage(
+                  topic,
+                  message,
+                  this.adapter,
+                  this.config.parseCharCodes,
+                  this.config.payloadParsing,
+                  undefined,
+                  this.config.jsonValueAttribute,
+              );
         let messageType = typeof parsedForType.message;
         let stateType: ioBroker.CommonType = Array.isArray(parsedForType.message)
             ? 'array'
@@ -2278,6 +2286,8 @@ export default class MQTTServer {
                     this.adapter,
                     this.config.parseCharCodes,
                     this.config.payloadParsing,
+                    undefined,
+                    this.config.jsonValueAttribute,
                 );
                 let stateType: ioBroker.CommonType;
                 if (parsedMessage.isStateObject) {
@@ -2573,6 +2583,7 @@ export default class MQTTServer {
                 this.config.parseCharCodes,
                 this.config.payloadParsing,
                 client.id,
+                this.config.jsonValueAttribute,
             );
         }
 

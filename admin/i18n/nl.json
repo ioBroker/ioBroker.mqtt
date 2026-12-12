@@ -111,5 +111,7 @@
     "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Alleen ioBroker-states naar de broker sturen en niets ontvangen. Een leeg patroonveld abonneert op alle topics.",
     "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Clientmodus: het certificaat van deze client en de privésleutel ervan, alleen nodig als de broker om een clientcertificaat vraagt (bijv. mosquitto met \"require_certificate true\"). Een gekoppeld certificaat wordt meegestuurd. Laat ze anders leeg.",
     "Send all states again every (s):": "Alle states opnieuw verzenden elke (s)",
-    "republishInterval_help": "Verzendt alle states van het publicatiemasker opnieuw met dit interval in seconden, ook als ze niet veranderd zijn (servermodus: aan elke client de waarden van zijn abonnementen, zoals bij het verbinden; \"Do not replay topics\" worden niet verzonden). 0 = uit"
+    "republishInterval_help": "Verzendt alle states van het publicatiemasker opnieuw met dit interval in seconden, ook als ze niet veranderd zijn (servermodus: aan elke client de waarden van zijn abonnementen, zoals bij het verbinden; \"Do not replay topics\" worden niet verzonden). 0 = uit",
+    "Value from JSON attribute": "Waarde uit JSON-attribuut",
+    "jsonValueAttribute_help": "Sommige apparaten sturen {\"value\": 123} in plaats van 123. Vul de naam van het attribuut in (hier: value) om alleen de waarde ervan op te slaan. Leeg = uit, het hele bericht wordt zoals voorheen opgeslagen."
 }

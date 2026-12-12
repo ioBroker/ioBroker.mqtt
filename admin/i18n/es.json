@@ -111,5 +111,7 @@
     "Only send ioBroker states to the broker and receive nothing. An empty pattern field subscribes to all topics.": "Solo enviar los estados de ioBroker al broker y no recibir nada. Un campo de patrones vacío se suscribe a todos los topics.",
     "Client mode: the certificate of this client and its private key, only needed if the broker asks for a client certificate (e.g. mosquitto with \"require_certificate true\"). A chained certificate is sent along with it. Otherwise leave them empty.": "Modo cliente: el certificado de este cliente y su clave privada, solo necesarios si el broker exige un certificado de cliente (p. ej. mosquitto con \"require_certificate true\"). Un certificado encadenado se envía junto con él. En caso contrario, déjelos vacíos.",
     "Send all states again every (s):": "Enviar de nuevo todos los estados cada (s)",
-    "republishInterval_help": "Envía de nuevo todos los estados de la máscara de publicación en este intervalo en segundos, aunque no hayan cambiado (modo servidor: a cada cliente los valores de sus suscripciones, como al conectarse; los \"Do not replay topics\" no se envían). 0 = desactivado"
+    "republishInterval_help": "Envía de nuevo todos los estados de la máscara de publicación en este intervalo en segundos, aunque no hayan cambiado (modo servidor: a cada cliente los valores de sus suscripciones, como al conectarse; los \"Do not replay topics\" no se envían). 0 = desactivado",
+    "Value from JSON attribute": "Valor del atributo JSON",
+    "jsonValueAttribute_help": "Algunos dispositivos envían {\"value\": 123} en lugar de 123. Introduzca el nombre del atributo (aquí: value) para guardar solo su valor. Vacío = desactivado, el mensaje completo se guarda como antes."
 }
