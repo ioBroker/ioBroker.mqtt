@@ -255,6 +255,9 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 -->
 
 ## Changelog
+### **WORK IN PROGRESS**
+- (@Schimi1983) Server mode: MQTT over WebSocket now uses the WebSocket support of `ws` directly instead of the outdated package `websocket-stream`, which pulled in an old `ws` with known security issues. Nothing changes for users
+
 ### 9.5.0-alpha.0 (2026-12-12)
 - (@Schimi1983) Server mode: no more warnings "setTimeout called, but adapter is shutting down" when the instance stops while devices are connected
 - (@Schimi1983) New setting "Value from JSON attribute": for devices that send e.g. `{"value": 21.5}`, only the value of this attribute is stored (empty = off, the default) (#458)
