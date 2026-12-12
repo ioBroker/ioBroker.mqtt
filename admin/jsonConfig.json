@@ -682,6 +682,56 @@
                     "lg": 4,
                     "xl": 4,
                     "help": "ms"
+                },
+                "_createTopicsHeader": {
+                    "newLine": true,
+                    "type": "header",
+                    "size": 4,
+                    "text": "Create topics at start"
+                },
+                "_createTopicsInfo": {
+                    "type": "staticText",
+                    "text": "createTopics_help",
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 12,
+                    "xl": 12
+                },
+                "createTopics": {
+                    "type": "table",
+                    "newLine": true,
+                    "xs": 12,
+                    "sm": 12,
+                    "md": 12,
+                    "lg": 8,
+                    "xl": 8,
+                    "items": [
+                        {
+                            "type": "text",
+                            "attr": "topic",
+                            "title": "Topic",
+                            "width": "70%",
+                            "filter": false,
+                            "sort": false,
+                            "default": ""
+                        },
+                        {
+                            "type": "select",
+                            "attr": "type",
+                            "title": "Type",
+                            "width": "30%",
+                            "filter": false,
+                            "sort": false,
+                            "default": "mixed",
+                            "options": [
+                                { "value": "mixed", "label": "Any" },
+                                { "value": "number", "label": "Number" },
+                                { "value": "boolean", "label": "True/false" },
+                                { "value": "string", "label": "Text" }
+                            ]
+                        }
+                    ]
                 }
             }
         }

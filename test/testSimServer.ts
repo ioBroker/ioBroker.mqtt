@@ -4869,3 +4869,43 @@ describe('MQTT server: value from a JSON attribute', function () {
         assert.strictEqual(other?.val, '{"other": 1}', 'a payload without the attribute is stored as before');
     });
 });
+
+// "Create topics at start" (#402): a created state can be written before anything was received,
+// and a client subscribed to its topic gets the value under the configured topic
+describe('MQTT server: topics created at start', function () {
+    this.timeout(10000);
+    const { createConfiguredTopics } = require('../build/lib/common');
+
+    it('MQTT server: a value written to a created state goes out on its topic', async () => {
+        const suitePort = ++port;
+        const adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true });
+        await createConfiguredTopics(adapter, [{ topic: 'plug1/relay/0/command', type: 'string' }], '', false, {});
+        const server = new Server(adapter, {});
+        await new Promise(resolve => setTimeout(resolve, 300));
+
+        const received: { topic: string; payload: string }[] = [];
+        let receiver: any;
+        await new Promise<void>(resolve => {
+            receiver = new Client(
+                isConnected => {
+                    if (isConnected) {
+                        receiver.subscribe('plug1/#', { qos: 0 });
+                        setTimeout(() => resolve(), 300);
+                    }
+                },
+                (topic: string, data: Buffer) => received.push({ topic, payload: data.toString() }),
+                { url: `127.0.0.1:${suitePort}`, clean: true, clientId: 'createTopicsClient', resubscribe: false },
+            );
+        });
+
+        const id = 'mqtt.0.plug1.relay.0.command';
+        const state = { val: 'on', ack: false, ts: Date.now(), lc: Date.now(), from: 'system.adapter.test.0', q: 0 };
+        await adapter.setForeignStateAsync(id, state as ioBroker.State);
+        server.onStateChange(id, state);
+        await new Promise(resolve => setTimeout(resolve, 500));
+        receiver.destroy();
+        await new Promise<void>(resolve => server.destroy(() => resolve()));
+
+        assert.deepStrictEqual(received, [{ topic: 'plug1/relay/0/command', payload: 'on' }]);
+    });
+});
