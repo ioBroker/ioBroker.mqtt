@@ -24,6 +24,7 @@ exports.replayMode = replayMode;
 exports.publishOnSubscribeFix = publishOnSubscribeFix;
 exports.clientCertificateOptions = clientCertificateOptions;
 exports.parsePublishMask = parsePublishMask;
+exports.createConfiguredTopics = createConfiguredTopics;
 const IOBROKER_STATE_PROPERTIES = ['val', 'ack', 'ts', 'q', 'lc', 'from', 'expire', 'user', 'c'];
 /**
  * Whether an ID or mask lies in a namespace. Compared up to the next dot, so `mqtt.10.a` is not
@@ -479,7 +480,7 @@ async function ensureObjectStructure(adapter, id, verifiedObjects) {
         verifiedObjects[idToCheck] = true;
     }
 }
-function convertMessage(topic, message, adapter, parseCharCodes, payloadParsing = 'full', clientID) {
+function convertMessage(topic, message, adapter, parseCharCodes, payloadParsing = 'full', clientID, jsonValueAttribute = '') {
     let type = typeof message;
     if (type !== 'string' && type !== 'number' && type !== 'boolean') {
         message = message ? message.toString('utf8') : 'null';
@@ -511,6 +512,28 @@ function convertMessage(topic, message, adapter, parseCharCodes, payloadParsing 
     // option and is still applied above, because its result is a string too.
     if (payloadParsing === 'none') {
         return { message, isStateObject: false };
+    }
+    // Devices like Victron send `{"value": 123}` instead of `123` (#458): with the attribute set,
+    // its value is taken and converted like a plain payload. A payload without it stays as it was.
+    const attribute = jsonValueAttribute.trim();
+    if (attribute && type === 'string' && message[0] === '{') {
+        let parsed;
+        try {
+            parsed = JSON.parse(message);
+        }
+        catch {
+            parsed = undefined;
+        }
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed) && attribute in parsed) {
+            const value = parsed[attribute];
+            if (typeof value === 'number' || typeof value === 'boolean') {
+                return { message: value, isStateObject: false };
+            }
+            if (typeof value === 'string') {
+                return convertMessage(topic, value, adapter, false, payloadParsing, clientID);
+            }
+            // null, an object or an array: the whole JSON payload is kept, as without the setting
+        }
     }
     if (type === 'string') {
         // Try to convert value
@@ -666,5 +689,62 @@ function parsePublishMask(mask) {
         }
     }
     return { patterns, exclusions };
+}
+const CREATE_TOPIC_TYPES = ['string', 'number', 'boolean', 'mixed'];
+/**
+ * Creates the states of the topics from the setting "Create topics at start" (#402), so that a
+ * topic can be written to before anything was received on it. An existing object is never
+ * changed, and no value is written.
+ *
+ * @param adapter The adapter instance
+ * @param entries The rows of the table
+ * @param prefix Configured topic prefix
+ * @param dotToUnderscore Whether dots in topic names are replaced by underscores
+ * @param verifiedObjects Cache of the parent objects that already exist
+ * @returns The IDs of the states that were created
+ */
+async function createConfiguredTopics(adapter, entries, prefix, dotToUnderscore, verifiedObjects) {
+    const created = [];
+    for (const entry of Array.isArray(entries) ? entries : []) {
+        const topic = (entry?.topic || '').trim().replace(/^\/+|\/+$/g, '');
+        if (!topic) {
+            continue;
+        }
+        if (/[+#*]/.test(topic)) {
+            adapter.log.warn(`Create topics at start: "${topic}" contains a wildcard and is skipped`);
+            continue;
+        }
+        const id = `${adapter.namespace}.${convertTopic2id(topic, false, prefix, adapter.namespace, dotToUnderscore)}`;
+        const type = CREATE_TOPIC_TYPES.includes(entry.type)
+            ? entry.type
+            : 'mixed';
+        try {
+            const existing = await adapter.getForeignObjectAsync(id);
+            if (existing && !(existing.type === 'folder' && existing.native?.autocreated)) {
+                continue;
+            }
+            await adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: {
+                    name: topic,
+                    type,
+                    role: 'state',
+                    read: true,
+                    write: true,
+                    desc: 'created from the settings',
+                },
+                native: { topic },
+            });
+            await ensureObjectStructure(adapter, id, verifiedObjects);
+            created.push(id);
+        }
+        catch (err) {
+            adapter.log.warn(`Create topics at start: cannot create "${id}": ${err.message}`);
+        }
+    }
+    if (created.length) {
+        adapter.log.info(`Created ${created.length} state(s) from "Create topics at start"`);
+    }
+    return created;
 }
 //# sourceMappingURL=common.js.map

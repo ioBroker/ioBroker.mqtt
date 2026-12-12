@@ -190,6 +190,8 @@ class MQTT extends adapter_core_1.Adapter {
         if (this.config.retransmitInterval < this.config.sendInterval) {
             this.config.retransmitInterval = this.config.sendInterval * 5;
         }
+        // Topics to write to before anything was received on them (#402)
+        await (0, common_1.createConfiguredTopics)(this, this.config.createTopics, this.config.prefix, this.config.dotToUnderscore, {});
         // If no subscription, start client or server
         if (this.config.type === 'client') {
             // eslint-disable-next-line @typescript-eslint/no-require-imports -- Keep the client library out of server mode.

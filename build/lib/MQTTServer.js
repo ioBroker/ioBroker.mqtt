@@ -74,6 +74,8 @@ class MQTTServer {
     // Wills whose "Will Delay Interval" has not passed yet, keyed by client id. A client that comes
     // back within the delay cancels its own will (MQTT-5.0 3.1.3.2.2).
     delayedWills = {};
+    /** Set by destroy(): the adapter is unloading and refuses new timers */
+    unloading = false;
     // When the value of a state stops being deliverable, from the MQTT 5 "Message Expiry Interval"
     // of the publish that produced it (MQTT-5.0 3.3.2.3.3). Absent means it never expires.
     messageExpiry = {};
@@ -146,6 +148,10 @@ class MQTTServer {
         this.init();
     }
     destroy(cb) {
+        // Closing the connections below runs their close handlers. They must not start new timers
+        // of the adapter any more: it is unloading and only logs "setTimeout called, but adapter is
+        // shutting down" for each of them.
+        this.unloading = true;
         if (this.resendTimer) {
             this.adapter.clearInterval(this.resendTimer);
             this.resendTimer = null;
@@ -425,6 +431,9 @@ class MQTTServer {
         if (this.updateClientsTimeout) {
             this.adapter.clearTimeout(this.updateClientsTimeout);
             this.updateClientsTimeout = undefined;
+        }
+        if (this.unloading) {
+            return;
         }
         this.updateClientsRestart = false;
         this.updateClientsTimeout = this.adapter.setTimeout(() => {
@@ -1267,6 +1276,11 @@ class MQTTServer {
         }
     }
     scheduleRetainSave() {
+        if (this.unloading) {
+            // no timer any more: a change from a closing connection (e.g. its will) is written at once
+            void this.saveRetainFlags();
+            return;
+        }
         this.retainedSaveTimer ||= this.adapter.setTimeout(() => {
             this.retainedSaveTimer = null;
             void this.saveRetainFlags();
@@ -1504,7 +1518,7 @@ class MQTTServer {
         // a valid ioBroker state object yields 'mixed'.
         const parsedForType = deleted
             ? { message: null, isStateObject: false }
-            : (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing);
+            : (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, undefined, this.config.jsonValueAttribute);
         let messageType = typeof parsedForType.message;
         let stateType = Array.isArray(parsedForType.message)
             ? 'array'
@@ -1741,7 +1755,7 @@ class MQTTServer {
                     throw new Error(`Object ${id} not exists`);
                 }
                 // only for type detection
-                const parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing);
+                const parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, undefined, this.config.jsonValueAttribute);
                 let stateType;
                 if (parsedMessage.isStateObject) {
                     stateType = typeof parsedMessage.message.val;
@@ -2000,7 +2014,7 @@ class MQTTServer {
         }
         let parsedMessage;
         if (this.topic2id[topic].obj) {
-            parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, client.id);
+            parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, client.id, this.config.jsonValueAttribute);
         }
         if (qos) {
             Object.keys(this.persistentSessions).forEach(clientId => {
@@ -2072,6 +2086,10 @@ class MQTTServer {
         }
         if (!delay) {
             send();
+            return;
+        }
+        if (this.unloading) {
+            // a delayed will would be cleared right away by destroy(), so it is not scheduled at all
             return;
         }
         this.adapter.log.debug(`Client [${client.id}] will is delayed by ${delay} seconds`);

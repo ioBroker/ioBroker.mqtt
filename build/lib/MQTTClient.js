@@ -901,7 +901,7 @@ class MQTTClient {
                         this.ignoreTopic(topic);
                         return;
                     }
-                    const parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing);
+                    const parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, undefined, this.config.jsonValueAttribute);
                     this.topic2id[topic].message = parsedMessage;
                     // Derive the datapoint type. For an ioBroker state object use the type of
                     // its `val` (a `val` of null is indeterminate → 'mixed'); a JSON string that
@@ -1058,7 +1058,7 @@ class MQTTClient {
                     }
                 }
                 let value;
-                const parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing);
+                const parsedMessage = (0, common_1.convertMessage)(topic, message, this.adapter, this.config.parseCharCodes, this.config.payloadParsing, undefined, this.config.jsonValueAttribute);
                 if (typeof parsedMessage.message === 'object') {
                     if (!this.config.onchange ||
                         JSON.stringify(this.topic2id[topic].message?.message) !== JSON.stringify(parsedMessage.message)) {
