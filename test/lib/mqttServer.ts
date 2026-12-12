@@ -4,8 +4,7 @@ import * as net from 'node:net';
 import * as tls from 'node:tls';
 import * as http from 'node:http';
 import * as https from 'node:https';
-import { Server as WsServer } from 'ws';
-import wsStream from 'websocket-stream';
+import { Server as WsServer, createWebSocketStream } from 'ws';
 
 interface MqttServerConfig {
     port?: number;
@@ -90,7 +89,9 @@ export default class MqttServerEmulator {
         const clients = this.#clients;
 
         socket.on('connection', stream => {
-            const client: MqttConnection = ws ? new MqttConnection(wsStream(stream)) : new MqttConnection(stream);
+            const client: MqttConnection = ws
+                ? new MqttConnection(createWebSocketStream(stream))
+                : new MqttConnection(stream);
 
             client.on('connect', packet => {
                 client.id = packet.clientId;
