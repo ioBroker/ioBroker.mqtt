@@ -108,6 +108,9 @@ export default class MQTTClient {
     // Loop protection (#414): values written to a state because they were received from the broker,
     // keyed by state id, together with the time they were received. Used to suppress echoing them back.
     private readonly lastReceived: Record<string, { val: string; ts: number }[]> = {};
+    // The last state change handled per id. Overlapping subscriptions (e.g. the own namespace and a
+    // publish pattern inside it) make js-controller with Redis deliver the same change twice (#746).
+    private readonly lastStateChange: Record<string, ioBroker.State> = {};
     private readonly namespaceRegEx: RegExp;
     private connected = false;
     // Protocol level to connect with. Starts at the configured one and is lowered to MQTT 3.1.1
@@ -249,6 +252,17 @@ export default class MQTTClient {
     }
 
     public onStateChange(id: string, state: ioBroker.State | null | undefined): void {
+        if (state && typeof state.ts === 'number') {
+            const last = this.lastStateChange[id];
+            if (last && last.ts === state.ts && last.ack === state.ack && last.val === state.val) {
+                // the same change once more (#746): publishing it would bypass the loop protection,
+                // because its echo entry was already used by the first delivery
+                return;
+            }
+            this.lastStateChange[id] = state;
+        } else if (!state) {
+            delete this.lastStateChange[id];
+        }
         this.send2Server(id, state);
     }
     public onMessage(topic: MqttTopic, message: any, retain: boolean, binary: boolean): void {

@@ -61,6 +61,16 @@ class Receiver {
     }
 
     /**
+     * Counts the received messages of one topic.
+     *
+     * @param topic The topic to count
+     * @returns The number of messages received on this topic
+     */
+    count(topic: string): number {
+        return this.received.filter(m => m.topic === topic).length;
+    }
+
+    /**
      * Waits until a message for `topic` was received.
      *
      * @param topic The awaited topic
@@ -645,6 +655,80 @@ tests.integration(path.join(__dirname, '..'), {
                         return state?.val || undefined;
                     },
                     45000,
+                );
+            });
+        });
+        // #746: in client mode the own namespace is subscribed, and a publish pattern inside it
+        // (here "mqtt.0.loop.*") was subscribed a second time. Every state change then arrived
+        // twice, the second one was not recognised as an echo, and the value went back and forth
+        // between broker and adapter without end.
+        suite('MQTT Adapter Client Mode: no echo loop with a publish pattern in the own namespace', getHarness => {
+            const PORT = 11890;
+            const emitterRx = new Receiver();
+            let mqttServer: MqttServer;
+            let emitter: MqttClient;
+
+            before(async function () {
+                this.timeout(90000);
+                const harness = getHarness();
+
+                mqttServer = new MqttServer({ user: USER, pass: PASS, port: PORT });
+                await wait(2000);
+                emitter = await connectClient('LoopEmitter', PORT, emitterRx);
+
+                await harness.changeAdapterConfig('mqtt', {
+                    native: {
+                        type: 'client',
+                        url: '127.0.0.1',
+                        port: PORT,
+                        user: USER,
+                        pass: PASS,
+                        publish: 'mqtt.0.loop.*',
+                        patterns: '#',
+                        doNotSubscribeOwnStates: false,
+                        sendAckToo: true,
+                        noEchoInterval: 2000,
+                        debug: false,
+                        onchange: false,
+                    },
+                    common: {
+                        enabled: true,
+                        loglevel: 'info',
+                    },
+                });
+
+                await harness.startAdapterAndWait();
+                await wait(3000);
+            });
+
+            after(async () => {
+                emitter?.stop();
+                if (mqttServer) {
+                    await new Promise<void>(resolve => mqttServer.stop(() => resolve()));
+                }
+                await wait(500);
+            });
+
+            it('MQTT client: a received value is stored once and not sent back to the broker', async function () {
+                this.timeout(20000);
+                const harness = getHarness();
+
+                emitterRx.reset();
+                await new Promise<void>((resolve, reject) =>
+                    emitter.publish('loop/value', 'ping', (err?: Error) => (err ? reject(err) : resolve())),
+                );
+
+                await poll('State "mqtt.0.loop.value"', async () => {
+                    const s = await harness.states.getStateAsync('mqtt.0.loop.value');
+                    return s?.val === 'ping' ? s : undefined;
+                });
+                await wait(3000);
+
+                // the broker forwards the message of the emitter once to the emitter itself;
+                // every further copy would be an echo of the adapter
+                assert.ok(
+                    emitterRx.count('loop/value') <= 1,
+                    `"loop/value" was received ${emitterRx.count('loop/value')} times`,
                 );
             });
         });

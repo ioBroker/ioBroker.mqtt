@@ -1146,6 +1146,22 @@ describe('MQTT client: loop protection when the state change comes early (#732)'
         assert.strictEqual(state?.val, 'b');
     });
 
+    it('a state change that is delivered twice is not published back (#746)', async () => {
+        // A publish pattern inside the own namespace (e.g. "mqtt.0.echo.*") overlaps the
+        // subscription of the own states, so js-controller with Redis delivers every change twice.
+        // Before, only the first delivery was recognised as an echo, the second one went to the
+        // broker, came back and was delivered twice again - without end.
+        const { seen } = await start((id, state) => {
+            client.onStateChange(id, state);
+            client.onStateChange(id, { ...state });
+        });
+
+        device.publish('echo/twice', 'a');
+        await new Promise(resolve => setTimeout(resolve, 1000));
+
+        assert.deepStrictEqual(seen, ['a'], 'the client must not publish the received value back');
+    });
+
     it('none of many values in flight on one topic is published back', async () => {
         // All writes of a burst are sent before the first state change comes back, e.g. when the broker
         // delivers the queued messages of a persistent session after a reconnect
