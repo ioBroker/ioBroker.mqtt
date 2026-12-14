@@ -159,8 +159,11 @@ class MQTT extends adapter_core_1.Adapter {
         }
         if (patterns.length) {
             for (const { pattern, original } of patterns) {
-                if (this.config.type === 'client' && pattern === `${this.namespace}.*`) {
-                    // it was subscribed earlier
+                if (this.config.type === 'client' &&
+                    (pattern === `${this.namespace}.*` ||
+                        (!this.config.doNotSubscribeOwnStates && pattern.startsWith(`${this.namespace}.`)))) {
+                    // already covered by the subscription of the own states above; subscribing it
+                    // again would deliver every change twice (#746)
                     continue;
                 }
                 if (pattern !== original && this.config.type !== 'client') {
