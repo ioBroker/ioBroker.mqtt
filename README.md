@@ -255,7 +255,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 -->
 
 ## Changelog
-### **WORK IN PROGRESS**
+### 9.5.2 (2026-12-15)
 - (@Schimi1983) Server mode: "Secure" without selected certificates no longer crashes the adapter again and again; it logs a clear error and does not start the server
 
 ### 9.5.1 (2026-12-14)
@@ -286,13 +286,6 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 - (@Schimi1983) Server mode: the checkbox "Publish states on subscribe" becomes the select "On subscribe send" with *All known values* (as before with the checkbox on, stays the default), *Only retained values* (MQTT standard: a value that a client published without "retain", e.g. a command, is no longer sent again on subscribe or with "Publish own states on connect") and *Nothing*. The existing setting is taken over. MQTT 5 "Retain Handling 1" is supported, and a second wildcard subscription no longer sends the values of the other subscriptions of the client again. The instance creates its own folder for files, which they need to be stored (#314, #709)
 - (@Schimi1983) Server mode, QoS 1/2: MQTT 5 clients no longer get a message again while the connection stands, only after a reconnect with a kept session. After the client confirmed a QoS 2 message with PUBREC, only the PUBREL is repeated instead of the whole message. A message is marked as a duplicate only when it is really sent again. A QoS 2 message that a client sends twice, and a repeated PUBREL, are confirmed again instead of being ignored, so the client does not repeat them forever. Two QoS 2 messages completed at the same moment could deliver one twice and keep the other one in the queue
 - (@Schimi1983) Server mode: a client that sends nothing for 1.5 times its keep alive is now disconnected even if the broker keeps sending to it, and WebSocket clients are checked too (before they had no timeout at all). A connection that does not log in within 30 seconds is closed. When the instance stops, open connections are closed at once instead of after a 2 second wait
-
-### 9.3.0 (2026-11-17)
-- (@GermanBluefox) Client mode reconnects after the broker refused the login (CONNACK error), e.g. while the broker is still starting (#703)
-- (@Schimi1983) Client mode: new setting "Do not subscribe" to only send ioBroker states to the broker; an empty pattern field still subscribes to all topics (#319)
-- (@Schimi1983) Server mode: a client that refuses the certificate (e.g. mosquitto without the CA certificate) is logged with a readable reason instead of the raw OpenSSL message. Timers use the adapter's own timer functions, which are cleared automatically when the instance stops (repository checker)
-- (@Schimi1983) The default publish mask `mqtt.0.*` of a new instance is changed to the own instance only on the first start. A mask `mqtt.0.*` entered later on purpose (e.g. on `mqtt.2`) is kept. After the update every instance except `mqtt.0` restarts once (#702)
-- (@GermanBluefox) Objects of the adapter (`info.connection`, `info.lastSession`, client objects) are created with `extendObject` instead of `setObject`, so settings on them (e.g. History) are kept. `@iobroker/testing` updated, the Blockly build script moved to `scripts/` (repository checker, #665)
 
 [Older changelogs can be found there](CHANGELOG_OLD.md)
 
