@@ -65,7 +65,15 @@ class MQTT extends Adapter {
 
         if (this.config.ssl && this.config.type === 'server') {
             // Load certificates
-            this.config.certificates = (await this.getCertificatesAsync())[0];
+            try {
+                this.config.certificates = (await this.getCertificatesAsync())[0];
+            } catch (e) {
+                // without this the rejection ends the adapter and the controller restarts it again and again
+                this.log.error(
+                    `"Secure" is on, but the certificates cannot be loaded (${e instanceof Error ? e.message : String(e)}). Select the public and private certificate in the instance settings. The server is not started`,
+                );
+                return;
+            }
         } else if (this.config.ssl && this.config.certPublic && this.config.certPrivate) {
             // Client mode: the certificate of this client, for a broker that asks for one (#202)
             try {
