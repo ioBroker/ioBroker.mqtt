@@ -732,5 +732,41 @@ tests.integration(path.join(__dirname, '..'), {
                 );
             });
         });
+
+        suite('MQTT Adapter Server Mode: "Secure" without certificates', getHarness => {
+            const PORT = 11892;
+
+            before(async function () {
+                this.timeout(90000);
+
+                const harness = getHarness();
+                await harness.changeAdapterConfig('mqtt', {
+                    native: {
+                        type: 'server',
+                        port: PORT,
+                        bind: '127.0.0.1',
+                        ssl: true,
+                        certPublic: '',
+                        certPrivate: '',
+                        certChained: '',
+                        publish: 'mqtt.0.*',
+                        debug: false,
+                    },
+                    common: {
+                        enabled: true,
+                        loglevel: 'info',
+                    },
+                });
+
+                await harness.startAdapterAndWait();
+            });
+
+            it('MQTT server: keeps running with an error instead of crashing, and does not listen', async function () {
+                this.timeout(20000);
+                await wait(5000);
+                assert.strictEqual(getHarness().didAdapterStop(), false, 'the adapter process has ended');
+                assert.strictEqual(await isListening(PORT), false);
+            });
+        });
     },
 });

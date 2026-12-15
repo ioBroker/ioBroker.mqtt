@@ -255,6 +255,9 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 -->
 
 ## Changelog
+### **WORK IN PROGRESS**
+- (@Schimi1983) Server mode: "Secure" without selected certificates no longer crashes the adapter again and again; it logs a clear error and does not start the server
+
 ### 9.5.1 (2026-12-14)
 - (@Schimi1983) Client mode: fixed an endless loop since 9.4.0 when a "publish" pattern lies inside the own instance (e.g. `mqtt.0.devices.*`) and own states are subscribed: received values were sent back to the broker again and again, until the adapter ran out of memory (#746)
 
