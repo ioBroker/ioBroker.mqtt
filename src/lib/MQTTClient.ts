@@ -15,6 +15,7 @@ import {
     clientCertificateOptions,
 } from './common';
 import type { MqttAdapterConfig, MqttTopic } from './types';
+import type { BrokerProblem } from './health';
 
 const messageboxRegex = new RegExp('\\.messagebox$');
 // Loop protection (#414): maximum number of received values remembered per state id. Entries expire
@@ -125,6 +126,8 @@ export default class MQTTClient {
     private republishTimer: ioBroker.Interval | undefined | null = null;
     /** The current run of publishAllStates(); a newer run replaces it */
     private publishRun: { periodic: boolean; progress: number; done?: boolean } | null = null;
+    /** Why the broker did not accept the last connection: reported to the system health of admin until connected */
+    public brokerProblem: BrokerProblem | null = null;
     /** After the broker refused the login, the next attempt comes not earlier than this (in ms) */
     private authErrorReconnectPeriod = 60_000;
     private readonly verifiedObjects = {};
@@ -1425,6 +1428,7 @@ export default class MQTTClient {
             }
             this.adapter.log.info(`Connected to ${this.config.url}`);
             this.lastLoggedError = '';
+            this.brokerProblem = null;
             // back to the configured period, it may be raised after a refused login
             this.client.options.reconnectPeriod = (this.config.reconnectPeriod || 10) * 1000;
             this.connected = true;
@@ -1497,6 +1501,15 @@ export default class MQTTClient {
                     (this.config.reconnectPeriod || 10) * 1000,
                     this.authErrorReconnectPeriod,
                 );
+            }
+            // other errors (e.g. the broker is not reachable) say nothing about the login: the last result stays
+            const code = String((err as Error & { code?: string | number }).code);
+            if (isAuthError(err)) {
+                this.brokerProblem = 'login';
+            } else if (CERTIFICATE_ERRORS.includes(code)) {
+                this.brokerProblem = 'certificate';
+            } else if (CLIENT_CERTIFICATE_ERRORS.includes(code)) {
+                this.brokerProblem = 'clientCertificate';
             }
 
             this.logConnectionError(err);

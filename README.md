@@ -255,6 +255,9 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 -->
 
 ## Changelog
+### **WORK IN PROGRESS**
+- (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)
+
 ### 9.5.2 (2026-12-15)
 - (@Schimi1983) Server mode: "Secure" without selected certificates no longer crashes the adapter again and again; it logs a clear error and does not start the server
 
