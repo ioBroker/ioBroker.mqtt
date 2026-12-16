@@ -7,6 +7,7 @@ const adapter_core_1 = require("@iobroker/adapter-core");
 const node_fs_1 = require("node:fs");
 const MQTTServer_1 = __importDefault(require("./lib/MQTTServer"));
 const securityChecker_1 = require("./lib/securityChecker");
+const health_1 = require("./lib/health");
 const common_1 = require("./lib/common");
 class MQTT extends adapter_core_1.Adapter {
     checkTimeout = null;
@@ -312,7 +313,18 @@ class MQTT extends adapter_core_1.Adapter {
                 if (obj.callback && obj.message) {
                     void this.testConnection(obj);
                 }
+                break;
             }
+            case 'getHealth':
+                // the system health of admin: from what is known now, without connecting anywhere
+                if (obj.callback) {
+                    this.sendTo(obj.from, obj.command, (0, health_1.healthFindings)({
+                        broker: this.config.url,
+                        brokerProblem: this.client?.brokerProblem ?? null,
+                        rejectedLogins: this.server?.rejectedLogins ?? {},
+                    }), obj.callback);
+                }
+                break;
         }
     };
     /**

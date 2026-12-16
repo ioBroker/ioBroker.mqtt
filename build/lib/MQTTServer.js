@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const MqttConnection_1 = __importDefault(require("./MqttConnection"));
 const common_1 = require("./common");
 const scram_1 = require("./scram");
+const health_1 = require("./health");
 const node_https_1 = require("node:https");
 const node_http_1 = require("node:http");
 const node_tls_1 = require("node:tls");
@@ -99,6 +100,8 @@ class MQTTServer {
     clientsCleanupTimer = null;
     /** Per address the failed TLS handshake that was last logged as warning (see onTlsClientError) */
     tlsErrorsLogged = new Map();
+    /** Clients whose login was refused recently, by client id: reported to the system health of admin */
+    rejectedLogins = {};
     updateClientsRunning = false;
     updateClientsRestart = false;
     ignoredTopicsRegexes = [];
@@ -2184,6 +2187,7 @@ class MQTTServer {
      */
     rejectAuthentication(client, reAuthentication = false) {
         client.authenticated = false;
+        this.rememberLogin(client, false);
         client._scram = undefined;
         client._completeConnect = undefined;
         if (reAuthentication) {
@@ -2194,6 +2198,17 @@ class MQTTServer {
             client.connack({ reasonCode: 0x87 }); // not authorized
         }
         client.close();
+    }
+    /**
+     * Remembers how the login of a client ended, for the system health of admin
+     *
+     * @param client the client
+     * @param accepted the login was accepted
+     */
+    rememberLogin(client, accepted) {
+        const ip = client.stream?.remoteAddress ?? '';
+        // an id the broker assigned changes with every attempt
+        (0, health_1.trackLogin)(this.rejectedLogins, client._assignedClientId ? ip : client.id, ip, accepted);
     }
     clientClose(client, reason) {
         if (!client) {
@@ -2336,6 +2351,9 @@ class MQTTServer {
                 // Everything that happens once the client is authenticated. Enhanced
                 // authentication needs another round trip first, so this cannot run inline.
                 const completeConnect = () => {
+                    if (this.config.user) {
+                        this.rememberLogin(client, true);
+                    }
                     const previous = this.clients[client.id];
                     if (previous && previous !== client) {
                         const oldAddress = previous.stream?.remoteAddress;
@@ -2494,6 +2512,7 @@ class MQTTServer {
                         // never log the credentials themselves
                         this.adapter.log.warn(`Client [${client.id}] has invalid credentials for user "${options.username ?? ''}"`);
                         client.authenticated = false;
+                        this.rememberLogin(client, false);
                         // A rejected login must not end the session of a client that is connected
                         // with the same ID; only an accepted CONNECT takes it over.
                         client.connack({ returnCode: 4 });

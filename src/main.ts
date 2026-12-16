@@ -5,6 +5,7 @@ import type MQTTClient from './lib/MQTTClient';
 import MQTTServer from './lib/MQTTServer';
 import type { MqttAdapterConfig, MqttPattern } from './lib/types';
 import { checkPublicIP } from './lib/securityChecker';
+import { healthFindings } from './lib/health';
 import {
     clientCertificateOptions,
     createConfiguredTopics,
@@ -404,7 +405,24 @@ class MQTT extends Adapter {
                 if (obj.callback && obj.message) {
                     void this.testConnection(obj);
                 }
+                break;
             }
+
+            case 'getHealth':
+                // the system health of admin: from what is known now, without connecting anywhere
+                if (obj.callback) {
+                    this.sendTo(
+                        obj.from,
+                        obj.command,
+                        healthFindings({
+                            broker: this.config.url,
+                            brokerProblem: this.client?.brokerProblem ?? null,
+                            rejectedLogins: this.server?.rejectedLogins ?? {},
+                        }),
+                        obj.callback,
+                    );
+                }
+                break;
         }
     };
 

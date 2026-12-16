@@ -86,6 +86,8 @@ class MQTTClient {
     republishTimer = null;
     /** The current run of publishAllStates(); a newer run replaces it */
     publishRun = null;
+    /** Why the broker did not accept the last connection: reported to the system health of admin until connected */
+    brokerProblem = null;
     /** After the broker refused the login, the next attempt comes not earlier than this (in ms) */
     authErrorReconnectPeriod = 60_000;
     verifiedObjects = {};
@@ -1167,6 +1169,7 @@ class MQTTClient {
             }
             this.adapter.log.info(`Connected to ${this.config.url}`);
             this.lastLoggedError = '';
+            this.brokerProblem = null;
             // back to the configured period, it may be raised after a refused login
             this.client.options.reconnectPeriod = (this.config.reconnectPeriod || 10) * 1000;
             this.connected = true;
@@ -1226,6 +1229,17 @@ class MQTTClient {
             // so the broker is not flooded with wrong credentials (#703)
             if (this.client && isAuthError(err)) {
                 this.client.options.reconnectPeriod = Math.max((this.config.reconnectPeriod || 10) * 1000, this.authErrorReconnectPeriod);
+            }
+            // other errors (e.g. the broker is not reachable) say nothing about the login: the last result stays
+            const code = String(err.code);
+            if (isAuthError(err)) {
+                this.brokerProblem = 'login';
+            }
+            else if (CERTIFICATE_ERRORS.includes(code)) {
+                this.brokerProblem = 'certificate';
+            }
+            else if (CLIENT_CERTIFICATE_ERRORS.includes(code)) {
+                this.brokerProblem = 'clientCertificate';
             }
             this.logConnectionError(err);
             if (this.connected) {

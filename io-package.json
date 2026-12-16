@@ -139,6 +139,9 @@
     "compact": true,
     "blockly": true,
     "messagebox": true,
+    "supportedMessages": {
+      "health": true
+    },
     "declareUsedResources": true,
     "readme": "https://github.com/ioBroker/ioBroker.mqtt/blob/master/README.md",
     "loglevel": "info",
