@@ -1350,6 +1350,40 @@ describe('MQTT server with MQTT 5 clients', function () {
         assert.deepStrictEqual(received, [{ topic: 'zwave/node1/switch/set', payload: 'true' }]);
     });
 
+    it('sendMessage2Client: only clients subscribed to the topic get the message', async () => {
+        const subscribers: Record<string, string> = {
+            msgTasmota: 'cmnd/tasmota1/#',
+            msgStripe: 'stripe2/cmnd/+',
+            msgLed: 'otto/cmnd/LED3',
+            msgNothing: '',
+        };
+        const received: Record<string, { topic: string; payload: string; qos: number }[]> = {};
+        for (const [clientId, filter] of Object.entries(subscribers)) {
+            const { client } = await connectTracked(clientId, 4);
+            received[clientId] = [];
+            client.on('message', (t: string, payload: Buffer, packet: any) =>
+                received[clientId].push({ topic: t, payload: payload.toString(), qos: packet.qos }),
+            );
+            if (filter) {
+                await client.subscribeAsync({ [filter]: { qos: clientId === 'msgLed' ? 1 : 0 } });
+            }
+        }
+        await wait(500);
+        Object.keys(received).forEach(clientId => (received[clientId] = []));
+
+        server.onMessage('otto/cmnd/LED3', '#555555', false);
+        server.onMessage('stripe2/cmnd/Color', '#00ff00', false);
+        server.onMessage('nobody/listens', 'x', false);
+        await wait(500);
+
+        assert.deepStrictEqual(received, {
+            msgTasmota: [],
+            msgStripe: [{ topic: 'stripe2/cmnd/Color', payload: '#00ff00', qos: 0 }],
+            msgLed: [{ topic: 'otto/cmnd/LED3', payload: '#555555', qos: 1 }],
+            msgNothing: [],
+        });
+    });
+
     it('MQTT 5: "Retain Handling" 2 skips the stored value, 0 delivers it', async () => {
         const id = 'mqtt.0.rh.known';
         states[id] = { val: 'stored', ack: true };
