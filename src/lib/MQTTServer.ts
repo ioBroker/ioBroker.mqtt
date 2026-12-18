@@ -456,13 +456,45 @@ export default class MQTTServer {
         }
     }
 
+    /**
+     * Publishes a message from "sendMessage2Client" (e.g. the Blockly block "MQTT message"). Like
+     * a PUBLISH from a client, it reaches only the clients with a subscription that matches the
+     * topic (MQTT-3.3.5-1), not every connected client.
+     *
+     * @param topic The topic, published exactly as given
+     * @param message The payload
+     * @param retain The RETAIN flag
+     * @param binary Whether the payload is binary
+     */
     onMessage(topic: MqttTopic, message: any, retain: boolean, binary?: boolean): void {
         if (this.server) {
             setImmediate(() => {
+                const ids = this.messageIds(topic);
+                const sharedRecipients = new Set<string>();
+                for (const id of ids) {
+                    this.resolveSharedRecipients(id).forEach(clientId => sharedRecipients.add(clientId));
+                }
+
+                let delivered = false;
                 for (const k in this.clients) {
                     if (Object.prototype.hasOwnProperty.call(this.clients, k)) {
-                        this.sendMessage2Client(this.clients[k], topic, message, retain ?? this.config.retain, binary);
+                        const client = this.clients[k];
+                        const subscriptions = this.messageSubscriptions(client, ids, sharedRecipients.has(client.id));
+                        if (subscriptions.length) {
+                            delivered = true;
+                            this.sendMessage2Client(
+                                client,
+                                topic,
+                                message,
+                                retain ?? this.config.retain,
+                                binary,
+                                subscriptions,
+                            );
+                        }
                     }
+                }
+                if (!delivered) {
+                    this.adapter.log.debug(`No client subscribed to "${topic}", the message is not sent`);
                 }
 
                 /*
@@ -1522,13 +1554,60 @@ export default class MQTTServer {
         };
     }
 
+    /**
+     * The state IDs a topic of "sendMessage2Client" stands for, to match it against the
+     * subscriptions, which are kept as IDs. A known topic has its ID; otherwise the ID in the own
+     * namespace and the foreign one, as a PUBLISH of a client on this topic would look them up.
+     *
+     * @param topic The topic of the message
+     * @returns The IDs, empty for a topic that is no ID
+     */
+    private messageIds(topic: MqttTopic): string[] {
+        const known = this.topic2id[topic]?.id;
+        if (known) {
+            return [known];
+        }
+        const id = convertTopic2id(
+            topic,
+            false,
+            this.config.prefix,
+            this.adapter.namespace,
+            this.config.dotToUnderscore,
+        );
+        return id ? [`${this.adapter.namespace}.${id}`, id] : [];
+    }
+
+    /**
+     * The subscriptions of a client a message of "sendMessage2Client" is delivered through.
+     *
+     * @param client The connected client
+     * @param ids The IDs of the topic, see messageIds()
+     * @param drawn Whether the client was drawn for one of its shared subscriptions
+     * @returns The subscriptions, empty if the client does not get the message
+     */
+    private messageSubscriptions(client: MqttClientConnection, ids: string[], drawn: boolean): MqttSubscription[] {
+        const subscriptions = new Set<MqttSubscription>();
+        for (const id of ids) {
+            this.matchingSubscriptions(client, id).forEach(s => subscriptions.add(s));
+        }
+        const all = [...subscriptions];
+        const unshared = all.filter(s => !s.shareName);
+        if (unshared.length) {
+            return unshared;
+        }
+        return drawn ? all : [];
+    }
+
     private sendMessage2Client(
         client: MqttClientConnection,
         topic: MqttTopic,
         payload: ioBroker.State | ioBroker.StateValue,
         retain: boolean,
-        binary?: boolean,
+        binary: boolean | undefined,
+        subscriptions: MqttSubscription[],
     ): void {
+        // the message has no publisher, so it goes out with the QoS of the subscription
+        const qos = this.deliveryQos(subscriptions);
         const message = this.addMessageAttributes(
             {
                 topic,
@@ -1537,10 +1616,10 @@ export default class MQTTServer {
                 retain,
                 ts: Date.now(),
                 count: 0,
-                qos: client._subsID?.[topic]?.qos ?? 0,
+                qos,
                 messageId: 0,
             },
-            { qos: client._subsID?.[topic]?.qos ?? 0, retain },
+            { qos, retain },
             client,
         );
 

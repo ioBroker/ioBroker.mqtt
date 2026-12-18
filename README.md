@@ -171,6 +171,7 @@ You may send / publish messages on topics using `sendTo` method from your adapte
  * @param {string}  payload.message   Message to be published on specified topic
  *
  * The topic is published exactly as given: the "Prefix for all topics" is not added.
+ * In server mode only the clients subscribed to the topic get the message.
  */
 adapter.sendTo('mqtt.0', 'sendMessage2Client', { topic: 'your/topic/here', message: 'your message', retain: true });
 ```
@@ -257,6 +258,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 ## Changelog
 ### **WORK IN PROGRESS**
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)
+- (@GermanBluefox) Server mode: a message sent with `sendMessage2Client` (e.g. the Blockly block "MQTT message") now reaches only the clients subscribed to its topic, not every connected client. Before, e.g. Tasmota devices answered "unknown command" to topics of other devices, and several LED stripes reacted to a message for one of them
 
 ### 9.5.2 (2026-12-15)
 - (@Schimi1983) Server mode: "Secure" without selected certificates no longer crashes the adapter again and again; it logs a clear error and does not start the server
