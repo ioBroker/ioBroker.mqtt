@@ -29,7 +29,7 @@
     "message"
   ],
   "dependencies": {
-    "@iobroker/adapter-core": "^3.4.3",
+    "@iobroker/adapter-core": "^3.5.0",
     "mqtt": "^5.18.0",
     "mqtt-packet": "^9.0.2",
     "ws": "^8.23.3"
