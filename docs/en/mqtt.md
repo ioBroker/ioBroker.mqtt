@@ -1,4 +1,3 @@
-![](MQTT)
 # MQTT Server and Client
 
 ## Description

@@ -60,7 +60,7 @@
                     "lg": 4,
                     "xl": 4,
                     "min": 1,
-                    "max": 65565
+                    "max": 65535
                 },
                 "webSocket": {
                     "type": "checkbox",

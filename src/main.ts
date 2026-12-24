@@ -402,7 +402,9 @@ class MQTT extends Adapter {
 
             case 'test': {
                 // Try to connect to mqtt broker
-                if (obj.callback && obj.message) {
+                if (!obj.message) {
+                    this.answerInvalidMessage(obj, '{ url, port }');
+                } else if (obj.callback) {
                     void this.testConnection(obj);
                 }
                 break;
@@ -421,6 +423,12 @@ class MQTT extends Adapter {
                         }),
                         obj.callback,
                     );
+                }
+                break;
+
+            default:
+                if (obj.callback) {
+                    this.sendTo(obj.from, obj.command, { error: `Unknown command "${obj.command}"` }, obj.callback);
                 }
                 break;
         }
