@@ -1,4 +1,3 @@
-![](MQTT)
 ## MQTT Broker и клиент
 
 [MQTT](http://mqtt.org/) (Message Queue Telemetry Transport) это легковесный протокол, 

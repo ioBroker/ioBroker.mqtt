@@ -208,6 +208,26 @@ tests.integration(path.join(__dirname, '..'), {
                 const connectionInfo = await harness.states.getStateAsync('mqtt.0.info.connection');
                 assert.ok(connectionInfo, 'Connection info state should exist');
             });
+
+            it('Should answer unknown sendTo commands and "test" without a message', async function () {
+                this.timeout(30000);
+
+                // the instance is still running from the test before
+                const harness = getHarness();
+                const send = (command: string): Promise<unknown> =>
+                    new Promise((resolve, reject) => {
+                        const timer = setTimeout(() => reject(new Error(`No answer to "${command}"`)), 10000);
+                        harness.sendTo('mqtt.0', command, null, response => {
+                            clearTimeout(timer);
+                            resolve(response);
+                        });
+                    });
+
+                assert.deepStrictEqual(await send('doesNotExist'), { error: 'Unknown command "doesNotExist"' });
+                assert.deepStrictEqual(await send('test'), {
+                    error: 'sendTo "test" needs a message like { url, port }',
+                });
+            });
         });
 
         // Test suite for client mode with external MQTT server

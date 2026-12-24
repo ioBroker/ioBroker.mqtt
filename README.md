@@ -244,11 +244,7 @@ You can disable the creation of the client objects in the instance settings. (**
 Objects of clients that have not been connected for some days are removed automatically (**Remove client objects after**, default 7 days, `0` = never). This matters for devices that use a new client ID for every connection: without it, they leave a new object behind each time. The cleanup runs when the instance starts and then once a day. Objects for which you have switched on logging (e.g. History or InfluxDB) are kept.
 
 ### Messages with QoS 1 and 2
-In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is sent again: to MQTT 3.1.1 clients every 2 seconds while the connection stands, to MQTT 5 clients only when they connect again and keep their session (MQTT 5 does not allow sending it again on the same connection). A message that is sent again is marked as a duplicate, so the client can recognize it.
-
-## Todo
-* queue packets with `QoS 1/2` for the offline clients with the persistent session.
-  [Read here](https://www.hivemq.com/blog/mqtt-essentials-part-7-persistent-session-queuing-messages)
+In server mode, a message with QoS 1 or 2 that a client has not confirmed is sent again when the client connects again and keeps its session, not while the connection stands. It is then marked as a duplicate, so the client can recognize it. This applies to MQTT 3.1.1 and MQTT 5. A client that has switched off keep alive (`0`) and does not confirm a message within 20 seconds is disconnected, because the adapter cannot tell otherwise that the connection is dead.
 
 <!--
 	Placeholder for the next version (at the beginning of the line):
@@ -256,6 +252,12 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed yet is
 -->
 
 ## Changelog
+### **WORK IN PROGRESS**
+- (@Schimi1983) The page of the adapter on iobroker.net shows the current documentation
+- (@Schimi1983) Completed the translations of the settings in Spanish, French, Italian, Dutch, Polish and Portuguese
+- (@Schimi1983) The port in the settings can no longer be higher than 65535
+- (@Schimi1983) `sendTo` with an unknown command, or with `test` without a message, is answered with an error instead of not at all
+
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)
 - (@GermanBluefox) Server mode: a message sent with `sendMessage2Client` (e.g. the Blockly block "MQTT message") now reaches only the clients subscribed to its topic, not every connected client. Before, e.g. Tasmota devices answered "unknown command" to topics of other devices, and several LED stripes reacted to a message for one of them

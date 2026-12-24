@@ -127,7 +127,10 @@
       "Matthias Kleine <info@haus-automatisierung.com>"
     ],
     "docs": {
-      "en": "docs/en/mqtt.md",
+      "en": [
+        "README.md",
+        "docs/en/mqtt.md"
+      ],
       "ru": "docs/ru/mqtt.md"
     },
     "licenseInformation": {
