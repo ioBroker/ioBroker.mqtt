@@ -44,7 +44,7 @@
     "@iobroker/legacy-testing": "^4.0.2",
     "@iobroker/testing": "^6.3.6",
     "@types/node": "^22.20.8",
-    "blockly": "^13.4.0",
+    "blockly": "^13.5.1",
     "esbuild": "^0.28.2",
     "globals": "^17.15.0",
     "node.extend": "^2.0.4",
