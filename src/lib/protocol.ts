@@ -26,13 +26,9 @@ const MALFORMED = 0x81;
 const PROTOCOL_ERROR = 0x82;
 const TOPIC_NAME_INVALID = 0x90;
 
-const MESSAGE_PROPERTIES = [
-    'payloadFormatIndicator',
-    'messageExpiryInterval',
-    'contentType',
-    'responseTopic',
-    'correlationData',
-];
+/** What a publisher tells the receivers; it is forwarded unaltered, like the user properties */
+const FORWARDED_PROPERTIES = ['payloadFormatIndicator', 'contentType', 'responseTopic', 'correlationData'];
+const MESSAGE_PROPERTIES = ['messageExpiryInterval', ...FORWARDED_PROPERTIES];
 const ACK_PROPERTIES = ['reasonString'];
 
 /** Which properties a client may send in which packet (MQTT-5.0 2.2.2.2), "userProperties" always */
@@ -73,6 +69,22 @@ const protocolError = (reason: string): ProtocolError => ({ reasonCode: PROTOCOL
  */
 export function hasWildcard(topic: MqttTopic): boolean {
     return topic.includes('#') || topic.includes('+');
+}
+
+/**
+ * Picks the properties of a PUBLISH or will that belong to the message and have to reach every
+ * MQTT 5 subscriber (MQTT-3.3.2-4, -15, -16, -17 and -20). The others only concern the connection.
+ *
+ * @param properties The received properties
+ * @returns The properties to forward, or undefined if there are none
+ */
+export function forwardedProperties(
+    properties: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+    const names = properties
+        ? [...FORWARDED_PROPERTIES, 'userProperties'].filter(name => properties[name] !== undefined)
+        : [];
+    return names.length ? Object.fromEntries(names.map(name => [name, properties![name]])) : undefined;
 }
 
 /**

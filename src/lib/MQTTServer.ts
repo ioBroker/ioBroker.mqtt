@@ -23,7 +23,7 @@ import {
 } from './common';
 import type { ScramError } from './scram';
 import { createSalt, saltPassword, ScramExchange, SCRAM_SHA_256 } from './scram';
-import { findConnectError, hasWildcard } from './protocol';
+import { findConnectError, forwardedProperties, hasWildcard } from './protocol';
 import { trackLogin, type RejectedLogin } from './health';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
@@ -233,6 +233,8 @@ type PublishInfo = {
     publisher: string;
     /** When the message expires (ms), from the MQTT 5 "Message Expiry Interval" (MQTT-5.0 3.3.2.3.3) */
     expiresAt?: number;
+    /** The MQTT 5 properties for the receivers, e.g. the content type or the response topic */
+    properties?: Record<string, unknown>;
 };
 
 /** Anything that carries subscriptions: a connected client or a stored offline session. */
@@ -836,10 +838,8 @@ export default class MQTTServer {
                 state,
                 publish,
                 retain,
-                (_err, message) =>
-                    message && this.queueForSession(session, payload === undefined ? message : { ...message, payload }),
-                'live',
-                shared,
+                (_err, message) => message && this.queueForSession(session, message),
+                { shared, payload },
             );
 
         for (const session of Object.values(this.persistentSessions)) {
@@ -1349,9 +1349,9 @@ export default class MQTTServer {
     /**
      * Builds the MQTT 5 properties of an outgoing PUBLISH.
      *
-     * That is the subscription identifier, which tells the client which of its subscriptions matched
-     * (MQTT-5.0 3.3.4): one message for overlapping subscriptions carries the identifiers of all of
-     * them. MQTT 3.1.1 clients get no properties at all.
+     * Those of the publisher that belong to the message are passed on. The subscription identifier tells
+     * the client which of its subscriptions matched (MQTT-5.0 3.3.4): one message for overlapping
+     * subscriptions carries the identifiers of all of them. MQTT 3.1.1 clients get no properties at all.
      *
      * @param client The receiving client or offline session
      * @param subscriptions The subscriptions the message is delivered through
@@ -1367,7 +1367,7 @@ export default class MQTTServer {
             return undefined;
         }
 
-        const properties: Record<string, any> = {};
+        const properties: Record<string, any> = { ...publish?.properties };
 
         const identifiers = subscriptions.map(s => s.subscriptionIdentifier).filter((i): i is number => !!i);
         if (identifiers.length) {
@@ -1475,8 +1475,10 @@ export default class MQTTServer {
      *  from ioBroker. The message never gets a higher QoS (MQTT-3.8.4-6).
      * @param retain The RETAIN flag the value was published with
      * @param cb Gets the message, or none if the client is not subscribed
-     * @param delivery Whether this is the value the broker already had or a live forward
-     * @param shared The shared subscription the client was drawn for, instead of its normal ones
+     * @param options How the message is sent
+     * @param options.delivery Whether this is the value the broker already had or a live forward
+     * @param options.shared The shared subscription the client was drawn for, instead of its normal ones
+     * @param options.payload The payload as it was published, if it is not the one made from the state
      */
     private getMqttMessage<
         T extends MessageQueue & {
@@ -1491,8 +1493,7 @@ export default class MQTTServer {
         publish: PublishInfo | undefined,
         retain: boolean | undefined,
         cb: (err: string | null, message?: MqttMessage, client?: T) => void,
-        delivery: MessageDelivery = 'live',
-        shared?: MqttSubscription,
+        options: { delivery?: MessageDelivery; shared?: MqttSubscription; payload?: MqttMessage['payload'] } = {},
     ): void {
         if (!this.id2topic[id]) {
             // Without an object there is no topic. Looking it up again for every client and every
@@ -1538,30 +1539,16 @@ export default class MQTTServer {
 
                 this.topic2id[topic] ||= { obj: obj as ioBroker.StateObject, id: obj._id };
 
-                void this.getMqttMessage<T>(client, obj._id, state, publish, retain, cb, delivery, shared);
+                void this.getMqttMessage<T>(client, obj._id, state, publish, retain, cb, options);
             });
             return;
         }
 
+        const { delivery = 'live', shared } = options;
+
         // Binary states are delivered as raw files via sendBinaryState2Client, never as a
         // (URL) string message. Skip here so the file URL is not published as the payload.
-        if (this.topic2id[this.id2topic[id]]?.obj?.native?.binary) {
-            cb(null, undefined, client);
-            return;
-        }
-
-        // An expired value must not be handed out any more as the value the broker "already had".
-        // Only the delivery is suppressed — the ioBroker state itself stays untouched, other
-        // adapters keep using it.
-        if (delivery !== 'live' && publish?.expiresAt && publish.expiresAt <= Date.now()) {
-            this.adapter.log.debug(`Value of "${id}" expired, not sending it on subscribe`);
-            cb(null, undefined, client);
-            return;
-        }
-
-        // Without a value there is nothing to send on subscribe. An empty retained message would tell
-        // the client that the value was deleted (MQTT-3.3.1-10, MQTT 3.1.1: MQTT-3.3.1-11).
-        if (delivery !== 'live' && (state?.val == null || state.val === '')) {
+        if (options.payload === undefined && this.topic2id[this.id2topic[id]]?.obj?.native?.binary) {
             cb(null, undefined, client);
             return;
         }
@@ -1570,7 +1557,7 @@ export default class MQTTServer {
         let message: MqttMessage | undefined;
         // A deleted state and a value of null go out as an empty payload, which is how MQTT deletes
         // a value. As the string "null", a client that deleted a topic got a value back (#682).
-        const payload = state?.val != null ? state2string(state.val) : null;
+        const payload = options.payload ?? (state?.val != null ? state2string(state.val) : null);
         const isCommand = this.isCommand(state);
         const subscriptions = shared
             ? [shared]
@@ -1784,9 +1771,27 @@ export default class MQTTServer {
      *
      * @param client The receiving client
      * @param id The state id
+     * @param state The value
+     * @param publish What came with the PUBLISH, undefined for a value from ioBroker
      * @returns false if the value must not be replayed
      */
-    private mayReplay(client: MqttClientConnection, id: string): boolean {
+    private mayReplay(
+        client: MqttClientConnection,
+        id: string,
+        state: ioBroker.State | null | undefined,
+        publish: PublishInfo | undefined,
+    ): boolean {
+        // Without a value there is nothing to send. An empty retained message would tell the client
+        // that the value was deleted (MQTT-3.3.1-10, MQTT 3.1.1: MQTT-3.3.1-11).
+        if (state?.val == null || state.val === '') {
+            return false;
+        }
+        // Only the delivery of an expired value is suppressed, the ioBroker state stays untouched,
+        // because other adapters keep using it.
+        if (publish?.expiresAt && publish.expiresAt <= Date.now()) {
+            this.adapter.log.debug(`Value of "${id}" expired, not sending it to [${client.id}]`);
+            return false;
+        }
         // "Do not replay topics" (#709): never handed out as the value the broker already had, in
         // every mode. Live forwards do not pass here.
         if (isIgnoredTopic(id, this.noReplayTopicsRegexes)) {
@@ -1950,7 +1955,7 @@ export default class MQTTServer {
             return;
         }
 
-        if (delivery !== 'live' && !this.mayReplay(client, id)) {
+        if (delivery !== 'live' && !this.mayReplay(client, id, state, publish)) {
             cb?.(id);
             return;
         }
@@ -1981,8 +1986,7 @@ export default class MQTTServer {
 
                 cb?.(id);
             },
-            delivery,
-            shared,
+            { delivery, shared },
         );
     }
 
@@ -2019,7 +2023,8 @@ export default class MQTTServer {
             .readFileAsync(this.adapter.namespace, file)
             .then(res => {
                 const data = res?.file;
-                if (data === undefined || data === null) {
+                // an empty file is a deleted value, see mayReplay()
+                if (data === undefined || data === null || (delivery !== 'live' && !data.length)) {
                     cb?.(id);
                     return;
                 }
@@ -2041,6 +2046,7 @@ export default class MQTTServer {
                 if (properties) {
                     message.properties = properties;
                 }
+                message.expiresAt = publish?.expiresAt;
 
                 if (this.config.debug) {
                     this.adapter.log.debug(
@@ -2793,6 +2799,7 @@ export default class MQTTServer {
             this.adapter.log.debug(`Server stored binary "${topic}" (${message.length} bytes) as ${url}`);
         }
         this.published[entry.id] = publish;
+        this.noteClientPublish(entry.id, retain, !message.length);
         try {
             await this.adapter.setForeignStateAsync(entry.id, state);
         } catch {
@@ -2800,10 +2807,16 @@ export default class MQTTServer {
         }
         this.states[entry.id] = state;
 
+        const mayReceive = (clientId: string): boolean => this.mayReceive(clientId, state, publish);
+        if (publish.qos) {
+            const payload = message as unknown as string;
+            this.queueForOffline(entry.id, state, publish, retain, mayReceive, payload);
+        }
+
         // forward the binary to all other subscribed clients (like the onchange path in processTopic)
         if (this.config.onchange && this.server) {
             setImmediate(() => {
-                this.forward(entry.id, state, publish, retain, clientId => this.mayReceive(clientId, state, publish));
+                this.forward(entry.id, state, publish, retain, mayReceive);
             });
         }
     }
@@ -2850,7 +2863,11 @@ export default class MQTTServer {
         const message = packet.payload;
         const qos = packet.qos;
         const retain = packet.retain;
-        const publish: PublishInfo = { qos, publisher: client.id };
+        const publish: PublishInfo = {
+            qos,
+            publisher: client.id,
+            properties: forwardedProperties(packet.properties),
+        };
         const expiryInterval = packet.properties?.messageExpiryInterval;
         if (expiryInterval !== undefined) {
             publish.expiresAt = Date.now() + expiryInterval * 1000;

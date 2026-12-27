@@ -74,7 +74,8 @@ The broker answers every client with the protocol level that client announced, s
 MQTT 3.1.1 clients can use the same instance at the same time. Nothing has to be configured for it.
 
 Supported MQTT 5 features:
-- Reason codes on CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK and UNSUBACK
+- Reason codes on CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK and DISCONNECT. A client that breaks the protocol learns why it is disconnected
+- **Payload Format Indicator, Content Type, Response Topic, Correlation Data and User Properties** - are passed on with the message, so clients can also use the request/response pattern of MQTT 5. A value that is changed in ioBroker has none of them
 - **Topic aliases** - up to 32 per connection, announced in the CONNACK
 - **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active
 - **Subscription option "Retain Handling"** - `1` sends the value the broker already has only for a new subscription, not again when the client subscribes to the same filter once more, `2` tells the broker not to send the value it already has on subscribe, which otherwise happens when "Publish own states on connect" is enabled
@@ -86,7 +87,7 @@ Supported MQTT 5 features:
 - **Will Delay Interval** - the last will is only published once the delay has passed and the client did not come back, so a short network hiccup does not announce a device as offline. The delay never outlives the session expiry interval
 - **Maximum Packet Size** - a message larger than what the client announced it accepts is dropped instead of being sent
 - **Receive Maximum** - the broker keeps at most as many QoS 1/2 messages unacknowledged as the client allows and sends the rest once a slot becomes free
-- **Shared subscriptions** - several clients subscribe to `$share/<group>/<filter>` and the broker hands every matching message to exactly one of them, round robin. Useful to spread the load over several instances of the same consumer. Groups are independent of each other and of normal subscriptions, so a message can reach one member of every group plus every normal subscriber. A shared subscription never receives the stored value on subscribe, and combining it with "No Local" is a protocol error, both as the standard requires
+- **Shared subscriptions** - several clients subscribe to `$share/<group>/<filter>` and the broker hands every matching message to exactly one of them, round robin. Useful to spread the load over several instances of the same consumer. Groups are independent of each other and of normal subscriptions, so a message can reach one member of every group plus every normal subscriber. A client with a stored session stays in its group while it is offline; it gets messages for later only if no other member is connected. A shared subscription never receives the stored value on subscribe, and combining it with "No Local" is a protocol error, both as the standard requires
 - **Enhanced authentication with SCRAM-SHA-256** - see below
 
 ### Enhanced authentication (SCRAM-SHA-256)
@@ -273,6 +274,8 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Server mode, MQTT 5: "No Local" no longer holds back changes made in ioBroker shortly after an own message, and "Publish own states on connect" respects "Retain Handling"
 - (@Schimi1983) Server mode, MQTT 5: a client that sends packets the standard does not allow is disconnected with the reason, and a message that is dropped (ignored or too long topic) is no longer confirmed as delivered
 - (@Schimi1983) Server mode: a topic with `+` or `#` in its name is forwarded with `_` instead, and `sendMessage2Client` refuses such a topic. Other clients end the connection when they receive one
+- (@Schimi1983) Server mode, MQTT 5: content type, payload format, response topic, correlation data and user properties of a message reach the subscribers
+- (@Schimi1983) Server mode: a topic that is stored as file also reaches offline clients with a stored session, and new subscribers if it was published as retained
 - (@Schimi1983) Server mode, WebSocket: the subprotocol `mqtt` is confirmed when a client offers several ones
 
 ### 9.6.0 (2026-12-18)

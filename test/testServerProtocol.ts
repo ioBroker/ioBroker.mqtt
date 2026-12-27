@@ -751,3 +751,123 @@ describe('MQTT server protocol: WebSocket', function () {
         });
     }
 });
+
+describe('MQTT server protocol: properties of a message', function () {
+    this.timeout(10000);
+    let broker: Broker;
+    let publisher: RawClient;
+
+    const properties = {
+        payloadFormatIndicator: true,
+        contentType: 'application/json',
+        responseTopic: 'answer/1',
+        correlationData: Buffer.from([0, 255, 16]),
+        userProperties: { unit: 'W', tag: ['a', 'b'] },
+    };
+    // the user properties of a received packet have no prototype
+    const received = (packet: any): Record<string, any> => ({
+        ...packet.properties,
+        userProperties: { ...packet.properties?.userProperties },
+    });
+
+    const connect = (clientId: string, options?: Partial<RawClientOptions>): Promise<RawClient> =>
+        broker.connect({ clientId, protocolVersion: 5, ...options });
+
+    function publish(topic: string, options?: Record<string, any>): void {
+        publisher.connection.publish({
+            topic,
+            payload: '{"a":1}',
+            qos: 1,
+            messageId: 5,
+            retain: false,
+            properties: { ...properties, topicAlias: 1 },
+            ...options,
+        });
+    }
+
+    before(async () => {
+        broker = await startBroker(++port, { binaryTopics: 'properties/image' });
+        publisher = await connect('propertiesPublisher');
+    });
+
+    after(() => broker.stop());
+
+    it('reach a subscriber unaltered', async () => {
+        const client = await connect('propertiesLive');
+        const old = await broker.connect({ clientId: 'propertiesOld' });
+        await client.subscribe('properties/#');
+        await old.subscribe('properties/#');
+        publish('properties/live');
+        publish('properties/image', { payload: Buffer.from([1, 2, 255]) });
+        await wait(200);
+        assert.deepStrictEqual(client.of('publish').map(received), [properties, properties]);
+        assert.deepStrictEqual(old.messages().length, 2);
+        assert.strictEqual(old.of('publish')[0].properties, undefined, 'MQTT 3.1.1 has none');
+    });
+
+    it('reach a new subscriber and an offline client', async () => {
+        const options = { clean: false, properties: { sessionExpiryInterval: 60 } };
+        const offline = await connect('propertiesOffline', options);
+        await offline.subscribe('properties/stored', 1);
+        offline.close();
+        await wait(50);
+        publish('properties/stored', { retain: true });
+        await wait(100);
+        const resumed = await connect('propertiesOffline', options);
+        const { replayMode } = broker.server;
+        broker.server.replayMode = 'retained';
+        const client = await connect('propertiesNew');
+        await client.subscribe('properties/stored');
+        await wait(300);
+        broker.server.replayMode = replayMode;
+        assert.deepStrictEqual(resumed.of('publish').map(received), [properties]);
+        assert.deepStrictEqual(client.of('publish').map(received), [properties]);
+    });
+
+    it('a file reaches a new subscriber and an offline client too', async () => {
+        const options = { clean: false, properties: { sessionExpiryInterval: 60 } };
+        const offline = await connect('propertiesFile', options);
+        await offline.subscribe('properties/image', 1);
+        offline.close();
+        await wait(50);
+        const payload = Buffer.from([0, 200, 255]);
+        publish('properties/image', { payload, retain: true });
+        await wait(100);
+        const resumed = await connect('propertiesFile', options);
+        const { replayMode } = broker.server;
+        broker.server.replayMode = 'retained';
+        const client = await connect('propertiesNewFile');
+        await client.subscribe('properties/image');
+        await wait(300);
+        broker.server.replayMode = replayMode;
+        for (const receiver of [resumed, client]) {
+            assert.deepStrictEqual(receiver.of('publish').map(received), [properties]);
+            assert.deepStrictEqual(receiver.of('publish')[0].payload, payload);
+        }
+    });
+
+    it('of a will are published with it', async () => {
+        const client = await connect('propertiesWatcher');
+        await client.subscribe('properties/will');
+        const other = await connect('propertiesWill', {
+            will: { topic: 'properties/will', payload: 'gone', qos: 0, retain: false, properties },
+        });
+        other.close();
+        await wait(200);
+        assert.deepStrictEqual(client.of('publish').map(received), [properties]);
+    });
+
+    it('do not belong to a later value from ioBroker', async () => {
+        const client = await connect('propertiesChange');
+        await client.subscribe('properties/change');
+        publish('properties/change');
+        await wait(100);
+        const state = { val: 'x', ack: false, from: 'system.adapter.admin.0' };
+        broker.server.onStateChange('mqtt.0.properties.change', state);
+        await wait(100);
+        assert.deepStrictEqual(
+            client.of('publish').map(packet => packet.properties?.contentType),
+            ['application/json', undefined],
+        );
+    });
+});
