@@ -368,3 +368,247 @@ describe('MQTT server protocol: will, login and end of a connection', function (
         assert.strictEqual(connection.stream.destroyed, true);
     });
 });
+
+describe('MQTT server protocol: shared subscriptions', function () {
+    this.timeout(10000);
+    let broker: Broker;
+    let publisher: RawClient;
+    let messageId = 1;
+
+    const connect = (clientId: string, options?: Partial<RawClientOptions>): Promise<RawClient> =>
+        broker.connect({ clientId, protocolVersion: 5, ...options });
+
+    const persistent = (clientId: string): Promise<RawClient> =>
+        connect(clientId, { clean: false, properties: { sessionExpiryInterval: 60 } });
+
+    async function publish(...topics: string[]): Promise<void> {
+        for (const topic of topics) {
+            publisher.connection.publish({ topic, payload: 'v', qos: 1, messageId: messageId++, retain: false });
+            await wait(20);
+        }
+        await wait(100);
+    }
+
+    before(async () => {
+        broker = await startBroker(++port);
+        publisher = await connect('sharedPublisher');
+    });
+
+    after(() => broker.stop());
+
+    it('a resumed session is still a member of its group', async () => {
+        let client = await persistent('sharedResumed');
+        await client.subscribe('$share/g/resumed/#', 1);
+        client.close();
+        await wait(50);
+        client = await persistent('sharedResumed');
+        assert.strictEqual(client.of('connack')[0].sessionPresent, true);
+        await publish('resumed/1');
+        assert.deepStrictEqual(client.messages(), ['resumed/1=v']);
+    });
+
+    it('a message goes to one offline member, and only if no member is connected', async () => {
+        const online = await connect('sharedOnline');
+        await online.subscribe('$share/g/offline/#', 1);
+        for (const clientId of ['sharedOffline1', 'sharedOffline2']) {
+            const client = await persistent(clientId);
+            await client.subscribe('$share/g/offline/#', 1);
+            client.close();
+        }
+        await wait(50);
+        await publish('offline/1');
+        assert.deepStrictEqual(online.messages(), ['offline/1=v']);
+        online.close();
+        await wait(50);
+        await publish('offline/2', 'offline/3');
+
+        const received = [];
+        for (const clientId of ['sharedOffline1', 'sharedOffline2']) {
+            const client = await persistent(clientId);
+            await wait(300);
+            received.push(client.messages());
+        }
+        assert.deepStrictEqual(received.sort(), [['offline/2=v'], ['offline/3=v']]);
+    });
+
+    it('the same filter as normal subscription and in two groups are three subscriptions', async () => {
+        const client = await connect('sharedThree');
+        await client.subscribe('three/#', 1, {}, { subscriptionIdentifier: 1 });
+        await client.subscribe('$share/g1/three/#', 1, {}, { subscriptionIdentifier: 2 });
+        await client.subscribe('$share/g2/three/#', 1, {}, { subscriptionIdentifier: 3 });
+        const identifiers = async (topic: string): Promise<number[]> => {
+            await publish(topic);
+            return client
+                .of('publish')
+                .filter(packet => packet.topic === topic)
+                .map(packet => packet.properties.subscriptionIdentifier)
+                .sort();
+        };
+        assert.deepStrictEqual(await identifiers('three/1'), [1, 2, 3]);
+
+        client.connection.unsubscribe({ messageId: 1, unsubscriptions: ['three/#', '$share/g1/three/#'] });
+        assert.deepStrictEqual(await identifiers('three/2'), [3]);
+        assert.deepStrictEqual(client.of('unsuback')[0].granted, [0, 0]);
+    });
+
+    it('a refused subscription does not join the group', async () => {
+        const client = await connect('sharedRefused');
+        for (const topic of ['$share/g', '$share/g/', '$share//a', '$share/g+/a', '$share/g//']) {
+            const suback = await client.subscribe(topic, 1);
+            assert.deepStrictEqual(suback.granted, [0x8f], topic);
+        }
+        assert.ok(
+            Object.values<any>(broker.server.sharedGroups).every(group => !group.members.includes('sharedRefused')),
+        );
+    });
+});
+
+for (const version of [4, 5] as const) {
+    const name = version === 5 ? 'MQTT 5' : 'MQTT 3.1.1';
+
+    describe(`MQTT server protocol: subscriptions, ${name}`, function () {
+        this.timeout(10000);
+        let broker: Broker;
+        let publisher: RawClient;
+        let count = 0;
+
+        const connect = (): Promise<RawClient> =>
+            broker.connect({ clientId: `filter${version}-${++count}`, protocolVersion: version });
+
+        async function publish(...topics: string[]): Promise<void> {
+            for (const topic of topics) {
+                publisher.connection.publish({ topic, payload: 'v', qos: 0, retain: false });
+            }
+            await wait(150);
+        }
+
+        before(async () => {
+            broker = await startBroker(++port);
+            publisher = await connect();
+        });
+
+        after(() => broker.stop());
+
+        it('"+" matches exactly one level of the topic', async () => {
+            const client = await connect();
+            await client.subscribe('+/+/+');
+            await publish('p1', 'p1/a', 'p1/a/b', 'p1/a/b/c');
+            assert.deepStrictEqual(client.messages(), ['p1/a/b=v']);
+        });
+
+        it('a level with a dot is one level', async () => {
+            const client = await connect();
+            await client.subscribe('ip/+/temp');
+            await publish('ip/192.168.1.5/temp', 'ip/a/b/temp');
+            assert.deepStrictEqual(client.messages(), ['ip/192.168.1.5/temp=v']);
+
+            // after a restart the topic is only known from the object
+            const id = 'mqtt.0.ip.10.0.0.1.temp';
+            await broker.adapter.setForeignObjectAsync(id, {
+                type: 'state',
+                common: {},
+                native: { topic: 'ip/10.0.0.1/temp' },
+            });
+            broker.server.dottedTopics = undefined;
+            const second = await connect();
+            await second.subscribe('ip/+/temp');
+            broker.server.states[id] = { val: 7, ack: true, from: 'system.adapter.admin.0' };
+            broker.server.onStateChange(id, broker.server.states[id]);
+            await wait(100);
+            assert.ok(second.messages().includes('ip/10.0.0.1/temp=7'));
+        });
+
+        it('a leading wildcard does not match topics that start with "$"', async () => {
+            const all = await connect();
+            await all.subscribe('#');
+            const first = await connect();
+            await first.subscribe('+/uptime');
+            const system = await connect();
+            await system.subscribe('$SYS/#');
+            await publish('$SYS/uptime', 'a/uptime');
+            assert.ok(!all.messages().includes('$SYS/uptime=v'));
+            assert.deepStrictEqual(first.messages(), ['a/uptime=v']);
+            assert.deepStrictEqual(system.messages(), ['$SYS/uptime=v']);
+        });
+
+        it('the levels of the own namespace can still be named', async () => {
+            const client = await connect();
+            await client.subscribe('mqtt/0/own/+');
+            await publish('own/a');
+            assert.deepStrictEqual(client.messages(), ['own/a=v']);
+        });
+
+        it('"/" is refused, it has no state', async () => {
+            const client = await connect();
+            assert.deepStrictEqual((await client.subscribe('/')).granted, [version === 5 ? 0x8f : 0x80]);
+        });
+
+        it('SUBSCRIBE and UNSUBSCRIBE take effect in their order', async () => {
+            const client = await connect();
+            client.connection.subscribe({ messageId: 1, subscriptions: [{ topic: 'order/new', qos: 0 }] });
+            client.connection.unsubscribe({ messageId: 2, unsubscriptions: ['order/new', 'order/unknown'] });
+            await wait(100);
+            assert.deepStrictEqual(
+                client.received.map(packet => packet.cmd),
+                ['connack', 'suback', 'unsuback'],
+            );
+            if (version === 5) {
+                assert.deepStrictEqual(client.of('unsuback')[0].granted, [0x00, 0x11]);
+            }
+            await publish('order/new');
+            assert.deepStrictEqual(client.messages(), []);
+        });
+
+        it('UNSUBSCRIBE works after the object was deleted', async () => {
+            const client = await connect();
+            await client.subscribe('deleted/a');
+            broker.server.onObjectDeleted('mqtt.0.deleted.a');
+            client.connection.unsubscribe({ messageId: 2, unsubscriptions: ['deleted/a'] });
+            await wait(50);
+            await publish('deleted/a');
+            assert.deepStrictEqual(client.messages(), []);
+        });
+
+        it('a state without value is not sent on subscribe', async () => {
+            const { server } = broker;
+            const { replayMode } = server;
+            server.replayMode = 'all';
+            server.states['mqtt.0.empty.null'] = { val: null, ack: true };
+            server.states['mqtt.0.empty.text'] = { val: '', ack: true };
+            const client = await connect();
+            await client.subscribe('empty/null');
+            await client.subscribe('empty/text');
+            await client.subscribe('empty/new');
+            await wait(300);
+            server.replayMode = replayMode;
+            assert.deepStrictEqual(client.messages(), []);
+        });
+    });
+}
+
+describe('MQTT server protocol: No Local', function () {
+    this.timeout(10000);
+    let broker: Broker;
+
+    before(async () => {
+        broker = await startBroker(++port);
+    });
+
+    after(() => broker.stop());
+
+    it('only the own messages are held back, not what ioBroker writes right after them', async () => {
+        const client = await broker.connect({ clientId: 'noLocal', protocolVersion: 5 });
+        await client.subscribe('noLocal/#', 0, { nl: true });
+        client.connection.publish({ topic: 'noLocal/a', payload: '1', qos: 0, retain: false });
+        await wait(100);
+        assert.deepStrictEqual(client.messages(), []);
+
+        const id = 'mqtt.0.noLocal.a';
+        broker.server.onStateChange(id, { val: 1, ack: true, from: 'system.adapter.mqtt.0' });
+        await wait(50);
+        assert.deepStrictEqual(client.messages(), [], 'the own message as state change');
+        broker.server.onStateChange(id, { val: 2, ack: false, from: 'system.adapter.admin.0' });
+        await wait(50);
+        assert.deepStrictEqual(client.messages(), ['noLocal/a=2']);
+    });
+});

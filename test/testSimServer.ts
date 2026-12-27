@@ -4586,16 +4586,21 @@ describe('MQTT server: values sent on subscribe and on connect', function () {
         await publishValues('rmG');
         assert.ok(states['mqtt.0.rmG.plain'], 'the value published without RETAIN is a known state');
 
-        // Retain Handling 2: nothing on subscribe, so only the values sent on connect arrive
+        // once on subscribe and once on connect
         const client = await connect('rmGOnStart', 5);
         const seen = collect(client);
-        await client.subscribeAsync('rmG/#', { rh: 2 });
+        await client.subscribeAsync('rmG/#');
+        // Retain Handling 2 asks for no stored values at all
+        const without = await connect('rmGWithout', 5);
+        const seenWithout = collect(without);
+        await without.subscribeAsync('rmG/#', { rh: 2 });
         await wait(1200);
 
         assert.deepStrictEqual(
             seen.map(m => m.topic),
-            ['rmG/ret'],
+            ['rmG/ret', 'rmG/ret'],
         );
+        assert.deepStrictEqual(seenWithout, []);
     });
 
     it('MQTT 5 Retain Handling 1: the known value only for a new subscription', async () => {

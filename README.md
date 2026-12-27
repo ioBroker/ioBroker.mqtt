@@ -267,6 +267,10 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Server mode, MQTT 5: a faulty CONNECT is rejected with the reason, and a malformed or too large packet ends the connection with a DISCONNECT that names the reason
 - (@Schimi1983) Server mode: the last will was sent as "[object Object]" when the connection broke right after the login, and a will delay above 24.8 days was never sent
 - (@Schimi1983) Server mode: a connection that was taken over by a new one could stay open when the device was no longer reachable
+- (@Schimi1983) Server mode: a subscription with `+` also gets topics with a dot in that level, e.g. `sensors/+/temp` gets `sensors/192.168.1.5/temp`. `+/+/+` no longer gets topics with only one level, and `#` no longer gets topics that start with `$` (they need their own subscription, e.g. `$SYS/#`)
+- (@Schimi1983) Server mode: a topic without a value is no longer sent as an empty message on subscribe, which means "deleted" in MQTT
+- (@Schimi1983) Server mode, MQTT 5: shared subscriptions (`$share/...`) continue after a reconnect, a message for offline members is stored only once, and the same filter can be subscribed normally and in several groups
+- (@Schimi1983) Server mode, MQTT 5: "No Local" no longer holds back changes made in ioBroker shortly after an own message, and "Publish own states on connect" respects "Retain Handling"
 
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)
