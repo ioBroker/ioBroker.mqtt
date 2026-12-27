@@ -1303,14 +1303,14 @@ describe('MQTT server with MQTT 5 clients', function () {
         const received: string[] = [];
         client.on('message', (t: string) => received.push(t));
 
-        await client.subscribeAsync({ [topic]: { qos: 0 } });
+        await client.subscribeAsync({ [`${topic}/set`]: { qos: 0 } });
         await wait(700);
         received.length = 0;
 
         await client.publishAsync(`${topic}/set`, 'y');
         await wait(800);
 
-        assert.ok(received.includes(`${topic}/set`), 'without "No Local" extraSet sends the command back');
+        assert.deepStrictEqual(received, [`${topic}/set`], 'without "No Local" extraSet sends the command back');
     });
 
     it('extraSet: a value the client reports itself (ack=true) is not sent back to it (#349)', async () => {

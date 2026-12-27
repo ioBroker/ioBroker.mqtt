@@ -10,6 +10,7 @@ import {
     clientId2objectId,
     isBinaryTopic,
     idPattern2RegEx,
+    parsePublishMask,
     isValidTopicFilter,
     topicFilter2RegEx,
     convertMessage,
@@ -82,10 +83,12 @@ type MqttMessage = {
 type TopicFilter = {
     /** As the client sent it, a shared one with "$share/<name>/" */
     filter: MqttTopic;
-    /** Matches the state IDs */
-    regex: RegExp;
     /** Matches the topics */
     topicRegex: RegExp;
+    /** Matches the state IDs, null if the filter must not be compared with them */
+    regex: RegExp | null;
+    /** The filter names the levels "mqtt.N" of the own states, which are not part of their topics */
+    withNamespace: boolean;
 };
 type MqttSubscription = TopicFilter & {
     qos: 0 | 1 | 2;
@@ -113,6 +116,9 @@ interface PersistentSession {
     lifetime: number;
     /** Protocol level of the last connection, it decides which properties a message carries */
     protocolVersion: number;
+    /** Number and size of the stored messages that the limits apply to, see queueForSession() */
+    stored: number;
+    storedBytes: number;
     /** Messages were dropped since the client is offline, logged only once */
     overflow?: boolean;
 }
@@ -203,8 +209,10 @@ function sendableTopic(topic: MqttTopic): MqttTopic {
 /** A timer of Node.js cannot run longer (2^31 - 1 ms, 24.8 days) */
 const MAX_TIMEOUT_SECONDS = 2147483;
 
-/** How many messages of other clients the broker stores for a MQTT 5 client that is offline */
+/** How many QoS 1/2 messages of other clients the broker stores for a MQTT 5 client that is offline */
 const MAX_STORED_MESSAGES = 1000;
+/** How large their payloads may be together (bytes) */
+const MAX_STORED_BYTES = 10 * 1024 * 1024;
 
 /** How long a connection may take to send its last packet (ms) before it is cut off */
 const CLOSE_TIMEOUT = 5000;
@@ -231,8 +239,8 @@ const NO_OBJECT_RETRY = 60000;
 type MessageDelivery = 'live' | 'retained' | 'onConnect';
 
 /**
- * What a PUBLISH brought besides the value. The state change comes back without it, so it is kept
- * per state as long as the value stays.
+ * What a PUBLISH brought besides the value. It is kept per state as long as the value stays, for the
+ * clients that get the value later.
  */
 type PublishInfo = {
     qos: 0 | 1 | 2;
@@ -244,17 +252,18 @@ type PublishInfo = {
     properties?: Record<string, unknown>;
 };
 
+/** How a state is sent, see MQTTServer.getMqttMessage() */
+type SendOptions = {
+    delivery?: MessageDelivery;
+    subscription?: MqttSubscription;
+    payload?: MqttMessage['payload'];
+};
+
 /** Anything that carries subscriptions: a connected client or a stored offline session. */
 type Subscriber = {
     protocolVersion?: number;
     _subsID?: Record<string, MqttSubscription>;
     _subs?: Record<string, MqttSubscription>;
-};
-
-/** Where the QoS 1/2 messages to a connected client or a stored offline session wait for their acknowledgement. */
-type MessageQueue = {
-    _messages?: MqttMessage[];
-    _pendingMessages?: MqttMessage[];
 };
 
 /** The part of an incoming PUBLISH the topic alias handling needs. */
@@ -293,8 +302,8 @@ export default class MQTTServer {
         }
     > = {};
     private readonly id2topic: Record<string, MqttTopic> = {};
-    /** Set by the first subscription that needs them, see loadDottedTopics() */
-    private dottedTopics: Promise<void> | undefined;
+    /** Set by the first subscription that needs them, see loadTopics() */
+    private topicsLoaded: Promise<void> | undefined;
     /**
      * States in the publish mask that have no object, with the time of the last lookup: not looked
      * up again for every client and change, but only after NO_OBJECT_RETRY
@@ -361,6 +370,8 @@ export default class MQTTServer {
     private retainedSaveTimer: ioBroker.Timeout | undefined | null = null;
     private retainedSaveFailed = false;
     private readonly ownFrom: string;
+    /** The setting "publish", see isPublished() */
+    private publishMask?: { patterns: RegExp[]; exclusions: RegExp[] };
 
     constructor(adapter: ioBroker.Adapter, states: Record<string, ioBroker.State>) {
         this.adapter = adapter;
@@ -440,6 +451,8 @@ export default class MQTTServer {
         for (const connection of this.connections) {
             try {
                 connection.destroy();
+                // also one that is still waiting for its last packet to be sent
+                connection.stream.destroy();
             } catch {
                 // already gone
             }
@@ -449,12 +462,12 @@ export default class MQTTServer {
             this.adapter.clearInterval(this.clientsCleanupTimer);
             this.clientsCleanupTimer = null;
         }
-        // pending wills must not fire into a torn down adapter
+        // Pending wills must not fire into a torn down adapter. The sessions stay: the connections close
+        // after this, and publishWill() needs them to tell a delayed will from one that is due now.
         for (const clientId of Object.keys(this.delayedWills)) {
             this.adapter.clearTimeout(this.delayedWills[clientId]);
             delete this.delayedWills[clientId];
         }
-        this.persistentSessions = {};
         // write the last changes of the retained topics (best effort, the adapter is unloading)
         if (this.retainedSaveTimer) {
             this.adapter.clearTimeout(this.retainedSaveTimer);
@@ -543,7 +556,7 @@ export default class MQTTServer {
                         client,
                         this.messageSubscriptions(client, ids, topic),
                     ]),
-                    ...this.drawMembers(filter => ids.some(id => this.matches(filter, id, topic))).map(
+                    ...this.drawMembers((_clientId, filter) => ids.some(id => this.matches(filter, id, topic))).map(
                         ({ clientId, subscription }) => [this.clients[clientId], [subscription]],
                     ),
                 ] as [MqttClientConnection, MqttSubscription[]][];
@@ -606,6 +619,24 @@ export default class MQTTServer {
     }
 
     onStateChange(id: string, state: ioBroker.State | null | undefined): void {
+        // What this instance wrote for a client was already sent by distribute(). When the change comes
+        // back, a newer message of the topic may have arrived, so it cannot be assigned any more. Only
+        // the states of the instance itself (info.*) are sent from here.
+        if (state?.from === this.ownFrom && !id.startsWith(`${this.adapter.namespace}.info.`)) {
+            this.adapter.log.debug(`onStateChange ${id}: own change, already sent`);
+            this.noteIoBrokerChange(id, state);
+            return;
+        }
+        this.sendState(id, state);
+    }
+
+    /**
+     * Sends a state as a change made in ioBroker to everybody who is subscribed.
+     *
+     * @param id The state ID
+     * @param state The state
+     */
+    sendState(id: string, state: ioBroker.State | null | undefined): void {
         this.adapter.log.debug(`onStateChange ${id}: ${JSON.stringify(state)}`);
 
         this.noteIoBrokerChange(id, state);
@@ -614,22 +645,34 @@ export default class MQTTServer {
             return;
         }
 
-        // A change this instance wrote for a client keeps the QoS the client published it with; a
-        // value from ioBroker has no publisher and goes out with the QoS of the subscription (#715)
-        let publish: PublishInfo | undefined;
-        if (state?.from === this.ownFrom) {
-            publish = this.published[id];
-        } else {
-            delete this.published[id];
-        }
+        // a value from ioBroker has no publisher and goes out with the QoS of the subscription (#715)
+        delete this.published[id];
+        setImmediate(() => this.distribute(id, state, undefined, !this.config.noRetain));
+    }
 
-        setImmediate(() => {
-            this.forward(id, state, publish, !this.config.noRetain);
-            // a QoS 1/2 message of a client was already stored when it arrived
-            if (!publish?.qos) {
-                this.queueForOffline(id, state, publish, !this.config.noRetain);
-            }
-        });
+    /**
+     * Sends a change of a state to everybody who is subscribed: at once to the connected clients, and to
+     * the stored sessions of the others for later. Both happen in the same moment. A client that comes
+     * or goes in between would get the message twice or not at all (MQTT-4.5.0-1).
+     *
+     * @param id The state ID
+     * @param state The new state
+     * @param publish What came with the PUBLISH, undefined for a change in ioBroker
+     * @param retain The RETAIN flag
+     * @param payload The payload as it was published, undefined for a change in ioBroker
+     */
+    private distribute(
+        id: string,
+        state: ioBroker.State | null | undefined,
+        publish: PublishInfo | undefined,
+        retain: boolean,
+        payload?: MqttMessage['payload'],
+    ): void {
+        this.forward(id, state, publish, retain, payload);
+        // QoS 0 is not stored for later, a value from ioBroker has the QoS of the subscription
+        if (!publish || publish.qos || this.isSentAsState(id, state)) {
+            this.queueForOffline(id, state, publish, retain, payload);
+        }
     }
 
     private async updateClientObjects(): Promise<void> {
@@ -781,19 +824,55 @@ export default class MQTTServer {
      * "No Local" (MQTT-3.3.4-2). MQTT 3.1.1 has no such option, and devices that use one topic for
      * command and status would react to themselves, so they do not get them back. An exception is an
      * own command with `extraSet`, because "get" and "set" then use different topics. A value the
-     * device reported itself (ack=true) is still not sent back (#349).
+     * device reported itself (ack=true) is still not sent back (#349). For the other exception see
+     * isSentAsState().
      *
      * @param clientId The client or session
+     * @param id The state ID
      * @param state The state that would be sent
-     * @param publish What came with the PUBLISH of the client that sent it
+     * @param publish What came with the PUBLISH of the client that sent it, undefined for a change in ioBroker
      * @returns Whether the message may be sent
      */
-    private mayReceive(clientId: string, state: ioBroker.State | null | undefined, publish: PublishInfo): boolean {
+    private mayReceive(
+        clientId: string,
+        id: string,
+        state: ioBroker.State | null | undefined,
+        publish: PublishInfo | undefined,
+    ): boolean {
         return (
-            clientId !== publish.publisher ||
+            clientId !== publish?.publisher ||
             (this.clients[clientId] ?? this.persistentSessions[clientId])?.protocolVersion === 5 ||
-            this.isCommand(state)
+            this.isCommand(state) ||
+            this.isSentAsState(id, state)
         );
+    }
+
+    /**
+     * Whether a message of a client is also a state that ioBroker publishes. With "Publish only on
+     * change" switched off, everybody who is subscribed always got such a state: the client that sent
+     * it as well, and offline clients also with QoS 0. MQTT 3.1.1 clients can rely on it.
+     *
+     * @param id The state ID
+     * @param state The state
+     * @returns Whether it is sent like a change in ioBroker
+     */
+    private isSentAsState(id: string, state: ioBroker.State | null | undefined): boolean {
+        return !this.config.onchange && (this.config.sendAckToo || !state?.ack) && this.isPublished(id);
+    }
+
+    /**
+     * Whether a state is one of those that ioBroker publishes, see the setting "publish".
+     *
+     * @param id The state ID
+     * @returns Whether its changes are published
+     */
+    private isPublished(id: string): boolean {
+        if (!this.publishMask) {
+            const { patterns, exclusions } = parsePublishMask(this.config.publish);
+            this.publishMask = { patterns: patterns.map(p => new RegExp(idPattern2RegEx(p.pattern))), exclusions };
+        }
+        const matches = (regex: RegExp): boolean => regex.test(id);
+        return this.publishMask.patterns.some(matches) && !this.publishMask.exclusions.some(matches);
     }
 
     /**
@@ -804,23 +883,26 @@ export default class MQTTServer {
      * @param state The new state
      * @param publish What came with the PUBLISH, undefined for a change in ioBroker
      * @param retain The RETAIN flag
-     * @param mayReceive Whether a client may get the message, by default everybody
+     * @param payload The payload as it was published, undefined for a change in ioBroker
      */
     private forward(
         id: string,
         state: ioBroker.State | null | undefined,
         publish: PublishInfo | undefined,
         retain: boolean,
-        mayReceive?: (clientId: string) => boolean,
+        payload?: MqttMessage['payload'],
     ): void {
         const isCommand = this.isCommand(state);
+        const send = (client: MqttClientConnection, subscription?: MqttSubscription): void =>
+            this.sendState2Client(client, id, state, publish, retain, undefined, { subscription, payload });
+
         for (const client of Object.values(this.clients)) {
-            if ((!mayReceive || mayReceive(client.id)) && this.hasMatch(client, id, isCommand)) {
-                this.sendState2Client(client, id, state, publish, retain);
+            if (this.mayReceive(client.id, id, state, publish) && this.subscriptionsFor(client, id, isCommand).length) {
+                send(client);
             }
         }
-        for (const { clientId, subscription } of this.drawMembers(this.idMatcher(id, isCommand), mayReceive)) {
-            this.sendState2Client(this.clients[clientId], id, state, publish, retain, undefined, 'live', subscription);
+        for (const { clientId, subscription } of this.drawMembers(this.memberMatcher(id, state, publish))) {
+            send(this.clients[clientId], subscription);
         }
     }
 
@@ -832,55 +914,79 @@ export default class MQTTServer {
      * @param state The new state
      * @param publish What came with the PUBLISH, undefined for a change in ioBroker
      * @param retain The RETAIN flag
-     * @param mayReceive Whether a client may get the message, by default everybody
-     * @param payload The payload as it was published, if it is not the one made from the state
+     * @param payload The payload as it was published, undefined for a change in ioBroker
      */
     private queueForOffline(
         id: string,
         state: ioBroker.State | null | undefined,
         publish: PublishInfo | undefined,
         retain: boolean,
-        mayReceive?: (clientId: string) => boolean,
         payload?: MqttMessage['payload'],
     ): void {
         const isCommand = this.isCommand(state);
-        const queue = (session: PersistentSession, shared?: MqttSubscription): void =>
-            this.getMqttMessage<PersistentSession>(
+        // the state of a file only has its URL
+        const asState = !this.isBinaryState(id) && this.isSentAsState(id, state);
+        const queue = (session: PersistentSession, subscription?: MqttSubscription): void =>
+            this.getMqttMessage(
                 session,
                 id,
                 state,
                 publish,
                 retain,
-                (_err, message) => message && this.queueForSession(session, message),
-                { shared, payload },
+                (_err, message) => message && this.handOver(session, message),
+                { subscription, payload: asState && session.protocolVersion !== 5 ? undefined : payload },
             );
 
         for (const session of Object.values(this.persistentSessions)) {
             if (
                 !session.connected &&
-                (!mayReceive || mayReceive(session.id)) &&
-                this.hasMatch(session, id, isCommand)
+                this.mayReceive(session.id, id, state, publish) &&
+                this.subscriptionsFor(session, id, isCommand).length
             ) {
                 queue(session);
             }
         }
-        const drawn = this.drawMembers(this.idMatcher(id, isCommand), mayReceive, true);
-        for (const { clientId, subscription } of drawn) {
+        for (const { clientId, subscription } of this.drawMembers(this.memberMatcher(id, state, publish), true)) {
             queue(this.persistentSessions[clientId], subscription);
         }
     }
 
     /**
-     * Prepares the comparison of a topic filter with IDs and topics.
+     * Gives a message to the client of a session. Preparing it can take a moment (object lookup, file),
+     * and the client may have connected or disconnected meanwhile.
      *
-     * An ID of the own namespace is published without "mqtt.N". These levels are not part of the
-     * topic, so a filter must not match them with "+": "+/+/+" got topics with one level. A filter
-     * that names them ("mqtt/0/a/#") still works.
+     * @param session The session the message was prepared for
+     * @param message The message
+     */
+    private handOver(session: PersistentSession, message: MqttMessage): void {
+        if (this.persistentSessions[session.id] !== session) {
+            // the session ended, and with it the subscription
+            return;
+        }
+        const client = this.clients[session.id];
+        if (client) {
+            this.deliver(client, message);
+        } else {
+            this.queueForSession(session, message);
+        }
+    }
+
+    /**
+     * Prepares the comparison of a topic filter with topics and IDs, see matches().
      *
      * @param filter The topic filter, without "$share/<name>/"
-     * @returns The regular expressions for the ID and for the topic
+     * @returns The regular expressions for the topic and for the ID
      */
-    private compileFilter(filter: MqttTopic): Pick<TopicFilter, 'regex' | 'topicRegex'> {
+    private compileFilter(filter: MqttTopic): Omit<TopicFilter, 'filter'> {
+        const topicRegex = new RegExp(topicFilter2RegEx(filter));
+        const wildcard = /^[+#]/.test(filter);
+        // "*" is an ordinary character in MQTT. As a wildcard of ioBroker IDs, several of them in one
+        // filter kept the broker busy for seconds. With a prefix, the levels of the ID are not those of
+        // the topic, so they cannot be compared with a filter that starts with a wildcard.
+        if (filter.includes('*') || (wildcard && this.config.prefix)) {
+            return { topicRegex, regex: null, withNamespace: false };
+        }
+
         const id = convertTopic2id(
             filter,
             true,
@@ -892,27 +998,58 @@ export default class MQTTServer {
         // the expression of the filter without the leading "^"
         const own = idPattern2RegEx(id).substring(1);
         // a leading wildcard does not match topics that start with "$" (MQTT-4.7.2-1)
-        const wildcard = /^[+#]/.test(filter);
         const system = wildcard ? '(?!\\$)' : '';
-        const foreign = wildcard ? `(?!${namespace})` : '';
+        // "mqtt.N" is not part of the topic, so "+" must not match these levels: "+/+/+" got topics
+        // with one level. A filter that names them ("mqtt/0/a/#") still works.
+        const foreign = /^[+#]/.test(id) ? `(?!${namespace})` : '';
         return {
+            topicRegex,
             regex: new RegExp(`^${namespace}${system}${own}|^${foreign}${system}${own}`),
-            topicRegex: new RegExp(topicFilter2RegEx(filter)),
+            withNamespace: id.startsWith(`${this.adapter.namespace}.`),
         };
     }
 
     /**
-     * Whether a topic filter matches a state. The ID decides. Only a level with a dot
-     * ("s/192.168.1.5/temp") cannot be recognised in the ID, where the dot separates the levels, so
-     * in this case the topic counts as well (MQTT-4.7.1-3).
+     * Whether a topic filter matches a state.
+     *
+     * It does if it matches the topic (MQTT-4.7.1-3). The ID is compared as well, because the broker is
+     * more tolerant than the standard: "/a", "a/" and "a" are the same state, and a filter may leave out
+     * the prefix or name the levels "mqtt/0" of an own state. A dot separates the levels of an ID, but not
+     * those of a topic. So the ID does not count for a topic with a dot ("s/1/#" is not "s/1.2").
      *
      * @param filter The filter
      * @param id The state ID
      * @param topic The topic of the state
      * @returns Whether it matches
      */
-    private matches(filter: TopicFilter, id: string, topic: MqttTopic | undefined = this.id2topic[id]): boolean {
-        return filter.regex.test(id) || (!!topic?.includes('.') && filter.topicRegex.test(topic));
+    private matches(filter: TopicFilter, id: string, topic: MqttTopic): boolean {
+        return (
+            filter.topicRegex.test(topic) ||
+            (!!filter.regex && (filter.withNamespace || !topic.includes('.')) && filter.regex.test(id))
+        );
+    }
+
+    /**
+     * The topic a state is published with: the known one, otherwise the one made from its ID.
+     *
+     * @param id The state ID
+     * @returns The topic
+     */
+    private topicOf(id: string): MqttTopic {
+        return sendableTopic(
+            this.id2topic[id] ??
+                convertID2topic(id, null, this.config.prefix, this.adapter.namespace, this.config.removePrefix),
+        );
+    }
+
+    /**
+     * Whether the messages of a topic are stored as files.
+     *
+     * @param id The state ID
+     * @returns Whether the value of the state is the URL of a file
+     */
+    private isBinaryState(id: string): boolean {
+        return !!this.topic2id[this.id2topic[id]]?.obj?.native?.binary;
     }
 
     /**
@@ -922,31 +1059,31 @@ export default class MQTTServer {
      * @param topic Its topic
      */
     private setTopic(id: string, topic: MqttTopic): void {
-        this.id2topic[id] = topic;
-        if (topic.includes('.')) {
-            // more filters can match now, see matches()
+        if (topic !== this.topicOf(id)) {
+            // other filters can match now
             this.subscriptionMatches = new WeakMap();
         }
+        this.id2topic[id] = topic;
     }
 
     /**
-     * Reads the topics whose levels contain a dot from the objects of this instance, because a filter
-     * with "+" has to be compared with them, see matches(). Only for the first of these filters.
+     * Reads the topics that cannot be made from the ID (e.g. those with a dot in a level) from the
+     * objects of this instance, because a filter with "+" has to be compared with them. Only for the
+     * first of these filters.
      */
-    private loadDottedTopics(): Promise<void> {
-        this.dottedTopics ||= this.adapter
+    private loadTopics(): Promise<void> {
+        this.topicsLoaded ||= this.adapter
             .getForeignObjectsAsync(`${this.adapter.namespace}.*`, 'state')
             .then(objects => {
                 for (const [id, obj] of Object.entries(objects)) {
                     const topic = obj?.native?.topic;
-                    if (typeof topic === 'string' && topic.includes('.') && !this.id2topic[id]) {
-                        this.topic2id[topic] ||= { id, obj };
+                    if (topic && typeof topic === 'string' && !this.id2topic[id] && topic !== this.topicOf(id)) {
                         this.setTopic(id, topic);
                     }
                 }
             })
             .catch(e => this.adapter.log.warn(`Cannot read the topics of the objects: ${e as Error}`));
-        return this.dottedTopics;
+        return this.topicsLoaded;
     }
 
     /**
@@ -969,10 +1106,12 @@ export default class MQTTServer {
      * Shared subscriptions deliver on their own, see drawMembers().
      *
      * @param client The client or offline session
-     * @param id The state ID (or "<id>.set" for the "/set" topic of a command)
+     * @param stateId The state ID
+     * @param suffix ".set" for the "/set" topic of a command
      * @returns The matching subscriptions, empty if there is none
      */
-    private matchingSubscriptions(client: Subscriber, id: string): MqttSubscription[] {
+    private matchingSubscriptions(client: Subscriber, stateId: string, suffix = ''): MqttSubscription[] {
+        const id = stateId + suffix;
         const subs = client._subs;
         let cache = subs ? this.subscriptionMatches.get(subs) : undefined;
         const cached = cache?.get(id);
@@ -986,8 +1125,9 @@ export default class MQTTServer {
             matches.push(exact);
         }
         if (subs) {
+            const topic = this.topicOf(stateId) + suffix.replace('.', '/');
             for (const subscription of Object.values(subs)) {
-                if (!subscription.shareName && this.matches(subscription, id)) {
+                if (!subscription.shareName && this.matches(subscription, id, topic)) {
                     matches.push(subscription);
                 }
             }
@@ -1005,17 +1145,39 @@ export default class MQTTServer {
     }
 
     /**
-     * Whether a client has a normal subscription for a state.
+     * The normal subscriptions of a client that match the message for a state.
+     *
+     * With `extraSet` a command goes out on "<topic>/set". A client that subscribed to that topic, e.g.
+     * "zwave/+/+/set", has to get it (#494). A MQTT 3.1.1 client also gets it if it subscribed to
+     * "<topic>", as always; for MQTT 5 the filter must match the topic (MQTT-4.7.1-3).
      *
      * @param client The client or offline session
      * @param id The state ID
-     * @param isCommand A command, which goes out on "<topic>/set" with `extraSet`
-     * @returns Whether one matches
+     * @param isCommand A command, see isCommand()
+     * @returns The matching subscriptions, empty if there is none
      */
-    private hasMatch(client: Subscriber, id: string, isCommand: boolean): boolean {
+    private subscriptionsFor(client: Subscriber, id: string, isCommand: boolean): MqttSubscription[] {
+        if (!isCommand) {
+            return this.matchingSubscriptions(client, id);
+        }
+        const set = this.matchingSubscriptions(client, id, '.set');
+        return client.protocolVersion === 5 ? set : [...new Set([...this.matchingSubscriptions(client, id), ...set])];
+    }
+
+    /**
+     * The same rule as in subscriptionsFor() for one filter.
+     *
+     * @param filter The filter
+     * @param id The state ID
+     * @param isCommand A command, see isCommand()
+     * @param protocolVersion The protocol level of the client
+     * @returns Whether the filter matches the message for the state
+     */
+    private matchesState(filter: TopicFilter, id: string, isCommand: boolean, protocolVersion?: number): boolean {
+        const topic = this.topicOf(id);
         return (
-            this.matchingSubscriptions(client, id).length > 0 ||
-            (isCommand && this.matchingSubscriptions(client, `${id}.set`).length > 0)
+            (isCommand && this.matches(filter, `${id}.set`, `${topic}/set`)) ||
+            (!(isCommand && protocolVersion === 5) && this.matches(filter, id, topic))
         );
     }
 
@@ -1042,13 +1204,7 @@ export default class MQTTServer {
         delivery: MessageDelivery,
         publisher?: string,
     ): MqttSubscription[] {
-        let subscriptions = this.matchingSubscriptions(client, id);
-        if (isCommand) {
-            const set = this.matchingSubscriptions(client, `${id}.set`).filter(s => !subscriptions.includes(s));
-            if (set.length) {
-                subscriptions = [...subscriptions, ...set];
-            }
-        }
+        const subscriptions = this.subscriptionsFor(client, id, isCommand);
         if (delivery === 'live' && publisher === client.id) {
             return subscriptions.filter(s => !s.nl);
         }
@@ -1084,8 +1240,15 @@ export default class MQTTServer {
      * @param clientId The subscribing client
      */
     private joinSharedGroup(subscription: MqttSubscription, clientId: string): void {
-        const { filter, regex, topicRegex } = subscription;
-        const group = (this.sharedGroups[filter] ||= { filter, regex, topicRegex, members: [], cursor: 0 });
+        const { filter, regex, topicRegex, withNamespace } = subscription;
+        const group = (this.sharedGroups[filter] ||= {
+            filter,
+            regex,
+            topicRegex,
+            withNamespace,
+            members: [],
+            cursor: 0,
+        });
 
         if (!group.members.includes(clientId)) {
             group.members.push(clientId);
@@ -1118,14 +1281,27 @@ export default class MQTTServer {
     }
 
     /**
-     * The comparison of a shared group with a state, for drawMembers().
+     * Tells drawMembers() which members of the shared groups may get the message for a state.
      *
      * @param id The state ID
-     * @param isCommand A command, which also goes out on "<topic>/set" with `extraSet`
-     * @returns Tells whether a filter matches the state
+     * @param state The new state
+     * @param publish What came with the PUBLISH, undefined for a change in ioBroker
+     * @returns The check for one member
      */
-    private idMatcher(id: string, isCommand: boolean): (filter: TopicFilter) => boolean {
-        return filter => this.matches(filter, id) || (isCommand && this.matches(filter, `${id}.set`));
+    private memberMatcher(
+        id: string,
+        state: ioBroker.State | null | undefined,
+        publish: PublishInfo | undefined,
+    ): (clientId: string, group: TopicFilter) => boolean {
+        const isCommand = this.isCommand(state);
+        return (clientId, group) =>
+            this.mayReceive(clientId, id, state, publish) &&
+            this.matchesState(
+                group,
+                id,
+                isCommand,
+                (this.clients[clientId] ?? this.persistentSessions[clientId])?.protocolVersion,
+            );
     }
 
     /**
@@ -1136,26 +1312,26 @@ export default class MQTTServer {
      * no member is connected. A client in several groups can be picked by each of them, the groups
      * are independent of each other.
      *
-     * @param matches Whether a group gets the message
-     * @param mayReceive Whether a client may get the message, by default everybody
+     * @param matches Whether a member of a group may get the message
      * @param offline Look for offline sessions instead of connected clients
      * @returns The drawn members, each with the subscription it was drawn for
      */
     private drawMembers(
-        matches: (filter: TopicFilter) => boolean,
-        mayReceive: (clientId: string) => boolean = () => true,
+        matches: (clientId: string, group: TopicFilter) => boolean,
         offline = false,
     ): { clientId: string; subscription: MqttSubscription }[] {
         const drawn: { clientId: string; subscription: MqttSubscription }[] = [];
 
         for (const group of Object.values(this.sharedGroups)) {
-            if (!matches(group)) {
-                continue;
-            }
-            const members = group.members.filter(mayReceive);
+            const members = group.members.filter(clientId => matches(clientId, group));
             let available = members.filter(clientId => this.clients[clientId]);
             if (offline) {
-                available = available.length ? [] : members.filter(clientId => this.persistentSessions[clientId]);
+                available = available.length
+                    ? []
+                    : members.filter(clientId => {
+                          const session = this.persistentSessions[clientId];
+                          return session && !this.isSessionExpired(session);
+                      });
             }
             if (!available.length) {
                 continue;
@@ -1171,9 +1347,7 @@ export default class MQTTServer {
     }
 
     /**
-     * With `extraSet` a command (ack=false) is published on "<topic>/set". A client that subscribed
-     * to exactly that topic, e.g. "zwave/+/+/set", has to get it, although its filter does not match
-     * the state id itself (#494).
+     * With `extraSet` a command (ack=false) is published on "<topic>/set".
      *
      * @param state The state to send
      * @returns Whether the state goes out on the "/set" topic
@@ -1196,11 +1370,10 @@ export default class MQTTServer {
      */
     private deliver(client: MqttClientConnection, message: MqttMessage): void {
         if (this.clients[client.id] !== client) {
-            // The connection ended while the message was prepared. A kept session gets it after the
-            // reconnect, but not if the next connection is already there and got it itself.
+            // The connection ended while the message was prepared, but its session may go on
             const session = this.persistentSessions[client.id];
-            if (message.qos && session && !session.connected) {
-                this.queueForSession(session, message);
+            if (message.qos && session && session._subs === client._subs) {
+                this.handOver(session, message);
             }
             return;
         }
@@ -1228,6 +1401,9 @@ export default class MQTTServer {
      * @param message The message to send
      */
     private publishTracked(client: MqttClientConnection, message: MqttMessage): void {
+        // Only now, because a message can wait for long. One that is sent again keeps the identifier it
+        // had (MQTT-4.4.0-1).
+        message.messageId ||= this.getNextMessageId(client);
         // DUP only for a real redelivery: a message that never left the broker is sent for the first
         // time (MQTT-3.3.1-3)
         message.dup = !!message.sent;
@@ -1318,9 +1494,7 @@ export default class MQTTServer {
     }
 
     private sendWaiting(client: MqttClientConnection, message: MqttMessage): void {
-        this.adapter.log.debug(
-            `Client [${client.id}] Send waiting message: ${message.topic} and id ${message.messageId} = ${message.payload}`,
-        );
+        this.adapter.log.debug(`Client [${client.id}] Send waiting message: ${message.topic} = ${message.payload}`);
         if (message.released) {
             // The client already has the message and confirmed it with PUBREC: only the PUBREL is
             // repeated, never the PUBLISH again (MQTT-4.3.3-1, MQTT-4.4.0-1)
@@ -1337,23 +1511,51 @@ export default class MQTTServer {
             client.publish(message);
             return;
         }
-        // An unacknowledged message is sent again with the identifier it had (MQTT-4.4.0-1). Only one
-        // without an identifier, or whose identifier is taken by another message, gets a new one.
-        if (!message.messageId || this.isMessageIdInFlight(client, message.messageId, message)) {
-            message.messageId = this.getNextMessageId(client);
-        }
         this.publishTracked(client, message);
     }
 
     /**
+     * Ends the exchange of a QoS 1/2 message the broker sent. After a reconnect the client can confirm a
+     * message of the last connection before the broker sent it again. Then it must not be sent any more
+     * (MQTT-4.3.3-1).
+     *
+     * @param client The client
+     * @param messageId The packet identifier the client confirmed
+     * @returns Whether there was such a message
+     */
+    private acknowledged(client: MqttClientConnection, messageId: number): boolean {
+        const index = client._messages.findIndex(m => m.cmd === 'publish' && m.messageId === messageId);
+        if (index !== -1) {
+            client._messages.splice(index, 1);
+            this.flushPending(client);
+            return true;
+        }
+        const waiting = client._pendingMessages.findIndex(m => m.sent && m.messageId === messageId);
+        if (waiting === -1) {
+            return false;
+        }
+        client._pendingMessages.splice(waiting, 1);
+        // a message that was sent before always belongs to the resumed session
+        client._resumedMessages--;
+        return true;
+    }
+
+    /**
      * Puts the messages that still wait for a client behind those it did not acknowledge, so that a
-     * kept session sends all of them after the reconnect.
+     * kept session sends all of them after the reconnect. Those that were never sent are stored like
+     * messages for an offline client, or a device with a bad connection would later get every old
+     * value of a topic.
      *
      * @param client The client whose connection ends
      */
     private requeuePending(client: MqttClientConnection): void {
+        const session = this.persistentSessions[client.id];
         for (const message of client._pendingMessages ?? []) {
-            client._messages.push(message);
+            if (session && !message.sent) {
+                this.queueForSession(session, message);
+            } else {
+                client._messages.push(message);
+            }
         }
         client._pendingMessages = [];
         client._resumedMessages = 0;
@@ -1490,23 +1692,18 @@ export default class MQTTServer {
      * @param cb Gets the message, or none if the client is not subscribed
      * @param options How the message is sent
      * @param options.delivery Whether this is the value the broker already had or a live forward
-     * @param options.shared The shared subscription the client was drawn for, instead of its normal ones
-     * @param options.payload The payload as it was published, if it is not the one made from the state
+     * @param options.subscription The subscription the message is sent for, instead of all normal ones that
+     *  match: the shared one the client was drawn for, or a new one that gets the known values
+     * @param options.payload The payload to send, if it is not the one made from the state
      */
-    private getMqttMessage<
-        T extends MessageQueue & {
-            id: string;
-            _subsID?: Record<string, MqttSubscription>;
-            _subs?: Record<string, MqttSubscription>;
-        },
-    >(
-        client: T,
+    private getMqttMessage(
+        client: Subscriber & { id: string },
         id: string,
         state: ioBroker.State | undefined | null,
         publish: PublishInfo | undefined,
         retain: boolean | undefined,
-        cb: (err: string | null, message?: MqttMessage, client?: T) => void,
-        options: { delivery?: MessageDelivery; shared?: MqttSubscription; payload?: MqttMessage['payload'] } = {},
+        cb: (err: string | null, message?: MqttMessage) => void,
+        options: SendOptions = {},
     ): void {
         if (!this.id2topic[id]) {
             // Without an object there is no topic. Looking it up again for every client and every
@@ -1538,32 +1735,34 @@ export default class MQTTServer {
                     );
                     return;
                 }
+                // another adapter may use "native.topic" for something else
                 const topic =
-                    obj.native?.topic ||
-                    convertID2topic(
-                        obj._id,
-                        null,
-                        this.config.prefix,
-                        this.adapter.namespace,
-                        this.config.removePrefix,
-                    );
+                    typeof obj.native?.topic === 'string' && obj.native.topic
+                        ? obj.native.topic
+                        : convertID2topic(
+                              obj._id,
+                              null,
+                              this.config.prefix,
+                              this.adapter.namespace,
+                              this.config.removePrefix,
+                          );
                 this.setTopic(obj._id, topic);
                 obj.common ||= {} as ioBroker.StateCommon;
 
                 this.topic2id[topic] ||= { obj: obj as ioBroker.StateObject, id: obj._id };
 
-                void this.getMqttMessage<T>(client, obj._id, state, publish, retain, cb, options);
+                void this.getMqttMessage(client, obj._id, state, publish, retain, cb, options);
             });
             return;
         }
 
-        const { delivery = 'live', shared } = options;
+        const { delivery = 'live', subscription } = options;
 
         // Binary states are delivered as raw files via sendBinaryState2Client, never as a
         // (URL) string message. Skip here so the file URL is not published as the payload.
-        const binary = !!this.topic2id[this.id2topic[id]]?.obj?.native?.binary;
+        const binary = this.isBinaryState(id);
         if (binary && options.payload === undefined) {
-            cb(null, undefined, client);
+            cb(null);
             return;
         }
 
@@ -1573,16 +1772,16 @@ export default class MQTTServer {
         // a value. As the string "null", a client that deleted a topic got a value back (#682).
         const payload = options.payload ?? (state?.val != null ? state2string(state.val) : null);
         const isCommand = this.isCommand(state);
-        const subscriptions = shared
-            ? [shared]
+        const subscriptions = subscription
+            ? [subscription]
             : this.deliveringSubscriptions(client, id, isCommand, delivery, publish?.publisher);
 
         if (subscriptions.length) {
-            const topic = this.id2topic[id];
+            const topic = this.topicOf(id);
             const messageQos = this.deliveryQos(subscriptions, publish?.qos);
             message = this.addMessageAttributes(
                 {
-                    topic: sendableTopic(isCommand ? `${topic}/set` : topic),
+                    topic: isCommand ? `${topic}/set` : topic,
                     payload,
                     qos: messageQos,
                     retain: false,
@@ -1596,7 +1795,6 @@ export default class MQTTServer {
                     retain: this.effectiveRetain(client, subscriptions, retain ?? false, delivery),
                     binary,
                 },
-                client,
             );
             const properties = this.outgoingProperties(client, subscriptions, publish);
             if (properties) {
@@ -1607,7 +1805,7 @@ export default class MQTTServer {
             }
         }
 
-        cb(null, message, client);
+        cb(null, message);
     }
 
     /**
@@ -1623,17 +1821,14 @@ export default class MQTTServer {
      * Searching per value made each new message cost O(queue²): with 20000 unacknowledged messages
      * about 0.4 s, which kept the broker busy and delayed the acknowledgements even more.
      *
-     * @param client The receiving client or offline session
+     * @param client The receiving client
      * @returns The packet identifier
      */
-    private getNextMessageId(client?: MessageQueue): number {
+    private getNextMessageId(client: MqttClientConnection): number {
         let inFlight: Set<number> | null = null;
         for (let i = 0; i < 65535; i++) {
             const id = this.messageId;
             this.messageId = this.messageId >= 65535 ? 1 : this.messageId + 1;
-            if (!client) {
-                return id;
-            }
             if (!inFlight) {
                 if (!this.isMessageIdInFlight(client, id)) {
                     return id;
@@ -1651,30 +1846,35 @@ export default class MQTTServer {
      * Collects the packet identifiers of the QoS 1/2 messages in flight to a client, with the same
      * rules as {@link isMessageIdInFlight}.
      *
-     * @param client The receiving client or offline session
+     * @param client The receiving client
      * @returns The identifiers that are taken
      */
-    private messageIdsInFlight(client: MessageQueue): Set<number> {
+    private messageIdsInFlight(client: MqttClientConnection): Set<number> {
         const ids = new Set<number>();
-        client._messages?.forEach(m => m.cmd === 'publish' && ids.add(m.messageId));
-        client._pendingMessages?.forEach(m => ids.add(m.messageId));
+        client._messages.forEach(m => m.cmd === 'publish' && ids.add(m.messageId));
+        client._pendingMessages.slice(0, client._resumedMessages).forEach(m => ids.add(m.messageId));
         return ids;
     }
 
     /**
      * Whether a QoS 1/2 message to a client already carries this packet identifier. Inbound QoS 2
-     * messages are in the same queue, but they carry identifiers of the client and do not count.
+     * messages are in the same queue, but they carry identifiers of the client and do not count. Of the
+     * waiting messages only those of the resumed session, which are the first ones, can have one.
      *
-     * @param client The receiving client or offline session
+     * @param client The receiving client
      * @param id The packet identifier
-     * @param except A queued message that is not to be compared with
      * @returns Whether the identifier is taken
      */
-    private isMessageIdInFlight(client: MessageQueue, id: number, except?: MqttMessage): boolean {
-        return (
-            !!client._messages?.some(m => m !== except && m.cmd === 'publish' && m.messageId === id) ||
-            !!client._pendingMessages?.some(m => m !== except && m.messageId === id)
-        );
+    private isMessageIdInFlight(client: MqttClientConnection, id: number): boolean {
+        if (client._messages.some(m => m.cmd === 'publish' && m.messageId === id)) {
+            return true;
+        }
+        for (let i = 0; i < client._resumedMessages; i++) {
+            if (client._pendingMessages[i].messageId === id) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private addMessageAttributes(
@@ -1684,17 +1884,14 @@ export default class MQTTServer {
             retain: boolean;
             binary?: boolean;
         },
-        client?: MessageQueue,
     ): MqttMessage {
         const qos = message.qos ?? attributes.qos;
         return {
             ...message,
             qos,
             retain: attributes.retain,
-            // Every QoS 1/2 PUBLISH needs its own packet identifier (MQTT-2.3.1-2). Reusing the
-            // current counter value gave all messages the same ID, so a PUBACK could not be matched
-            // to the message it acknowledged and unacknowledged messages were retransmitted forever.
-            messageId: qos ? this.getNextMessageId(client) : 0,
+            // a QoS 1/2 message gets its own one when it is sent, see publishTracked()
+            messageId: 0,
             ts: Date.now(),
             count: 0,
             binary: attributes.binary,
@@ -1734,16 +1931,11 @@ export default class MQTTServer {
      * @returns The subscriptions, empty if the client does not get the message
      */
     private messageSubscriptions(client: MqttClientConnection, ids: string[], topic: MqttTopic): MqttSubscription[] {
-        const subscriptions = new Set(ids.flatMap(id => this.matchingSubscriptions(client, id)));
-        if (topic.includes('.')) {
-            // the state of this topic does not have to exist, see matches()
-            for (const subscription of Object.values(client._subs ?? {})) {
-                if (!subscription.shareName && subscription.topicRegex.test(topic)) {
-                    subscriptions.add(subscription);
-                }
-            }
-        }
-        return [...subscriptions];
+        const exact = ids.map(id => client._subsID?.[id]).filter(subscription => !!subscription);
+        const others = Object.values(client._subs ?? {}).filter(
+            subscription => !subscription.shareName && ids.some(id => this.matches(subscription, id, topic)),
+        );
+        return [...exact, ...others];
     }
 
     private sendMessage2Client(
@@ -1769,7 +1961,6 @@ export default class MQTTServer {
                 messageId: 0,
             },
             { qos, retain: this.effectiveRetain(client, subscriptions, retain, 'live') },
-            client,
         );
 
         if (this.config.debug) {
@@ -1964,9 +2155,9 @@ export default class MQTTServer {
         publish?: PublishInfo,
         retain?: boolean,
         cb?: (id: string) => void,
-        delivery: MessageDelivery = 'live',
-        shared?: MqttSubscription,
+        options: SendOptions = {},
     ): void {
+        const { delivery = 'live', subscription, payload } = options;
         if (messageboxRegex.test(id)) {
             return;
         }
@@ -1977,38 +2168,39 @@ export default class MQTTServer {
         }
 
         // Binary state: send the raw file bytes instead of the stored URL string
-        const binaryTopic = this.id2topic[id];
-        if (binaryTopic && this.topic2id[binaryTopic]?.obj?.native?.binary) {
-            this.sendBinaryState2Client(client, id, publish, retain, cb, delivery, shared);
+        if (this.isBinaryState(id)) {
+            this.sendBinaryState2Client(client, id, publish, retain, cb, options);
             return;
         }
 
-        this.getMqttMessage<MqttClientConnection>(
+        this.getMqttMessage(
             client,
             id,
             state,
             publish,
             retain,
-            (_err, message, client) => {
+            (_err, message) => {
                 if (message) {
                     if (this.config.debug) {
                         this.adapter.log.debug(
-                            `Client [${client!.id}] send to this client "${message.topic}": ${message.payload !== null ? message.payload : 'deleted'}`,
+                            `Client [${client.id}] send to this client "${message.topic}": ${message.payload !== null ? message.payload : 'deleted'}`,
                         );
                     }
 
-                    this.deliver(client!, message);
+                    this.deliver(client, message);
                 }
 
                 cb?.(id);
             },
-            { delivery, shared },
+            // A MQTT 5 client gets the payload exactly as it was published. A MQTT 3.1.1 client gets the
+            // value that ioBroker made of it ("1.0" is 1), as always.
+            { delivery, subscription, payload: client.protocolVersion === 5 ? payload : undefined },
         );
     }
 
     /**
-     * Sends a binary state to a subscribed client by reading its raw bytes back from the file
-     * storage (the state value itself only holds the file URL).
+     * Sends a binary state to a subscribed client: the bytes that were just published
+     * (`options.payload`), otherwise those of the file (the state value itself only holds its URL).
      */
     private sendBinaryState2Client(
         client: MqttClientConnection,
@@ -2016,15 +2208,15 @@ export default class MQTTServer {
         publish?: PublishInfo,
         retain?: boolean,
         cb?: (id: string) => void,
-        delivery: MessageDelivery = 'live',
-        shared?: MqttSubscription,
+        options: SendOptions = {},
     ): void {
+        const { delivery = 'live', subscription, payload } = options;
         const topic = this.id2topic[id];
         const file: string | undefined = topic ? this.topic2id[topic]?.obj?.native?.file : undefined;
 
         // Determine whether the client is subscribed and with which QoS
-        const subscriptions = shared
-            ? [shared]
+        const subscriptions = subscription
+            ? [subscription]
             : this.deliveringSubscriptions(client, id, false, delivery, publish?.publisher);
 
         if (!topic || !file || !subscriptions.length) {
@@ -2035,10 +2227,13 @@ export default class MQTTServer {
 
         const messageQos = this.deliveryQos(subscriptions, publish?.qos);
 
-        this.adapter
-            .readFileAsync(this.adapter.namespace, file)
-            .then(res => {
-                const data = res?.file;
+        // The next message of the topic may already have replaced the file, so it is not read for a
+        // message that is just being forwarded
+        (payload == null
+            ? this.adapter.readFileAsync(this.adapter.namespace, file).then(res => res?.file)
+            : Promise.resolve(payload)
+        )
+            .then(data => {
                 // an empty file is a deleted value, see mayReplay()
                 if (data === undefined || data === null || (delivery !== 'live' && !data.length)) {
                     cb?.(id);
@@ -2047,7 +2242,7 @@ export default class MQTTServer {
                 const wireRetain = this.effectiveRetain(client, subscriptions, retain ?? false, delivery);
                 const message = this.addMessageAttributes(
                     {
-                        topic: sendableTopic(topic),
+                        topic: this.topicOf(id),
                         payload: data as unknown as string,
                         qos: messageQos,
                         retain: wireRetain,
@@ -2056,7 +2251,6 @@ export default class MQTTServer {
                         messageId: 0,
                     },
                     { qos: messageQos, retain: wireRetain, binary: true },
-                    client,
                 );
                 const properties = this.outgoingProperties(client, subscriptions, publish);
                 if (properties) {
@@ -2107,7 +2301,7 @@ export default class MQTTServer {
                         () => this.sendStates2Client(client, list, delivery, done),
                         this.config.sendInterval,
                     ),
-                delivery,
+                { delivery },
             );
         } else {
             done?.();
@@ -2221,6 +2415,7 @@ export default class MQTTServer {
 
             obj.native ||= {};
             obj.native.topic = topic;
+            this.setTopic(id, topic);
             // Not awaited: the messages of a client are handled side by side, so a message that waited
             // here was overtaken by the next one of the topic, which then was written and forwarded
             // first (MQTT-4.6.0-6). The object write is sent before the state write anyway.
@@ -2279,7 +2474,7 @@ export default class MQTTServer {
         }
 
         // send a message to all other clients
-        if (this.config.onchange && this.server && (deleted || parsedForType.message != null)) {
+        if (this.server && (deleted || parsedForType.message != null)) {
             setImmediate(() => {
                 let state: ioBroker.State;
                 if (deleted) {
@@ -2289,17 +2484,15 @@ export default class MQTTServer {
                     if (parsedForType.isStateObject) {
                         state = parsedForType.message;
                     } else {
-                        state = { val: JSON.stringify(parsedForType.message) } as ioBroker.State;
+                        state = { val: JSON.stringify(parsedForType.message), ack: isAck } as ioBroker.State;
                     }
                 } else {
                     state = { val: parsedForType.message, ack: isAck } as ioBroker.State;
                 }
 
-                this.forward(id, state, publish, retain, clientId => this.mayReceive(clientId, state, publish));
+                this.distribute(id, state, publish, retain, message as MqttMessage['payload']);
             });
         }
-        // ELSE
-        // this will be done indirectly. The message will be sent to js-controller, and if the adapter is subscribed, it gets this message over stateChange
     }
 
     /**
@@ -2506,8 +2699,16 @@ export default class MQTTServer {
         this.topic2id[topic].id = stateObj._id;
         this.topic2id[topic].obj = stateObj;
         this.topic2id[topic].processing = false;
-        if (!this.id2topic[stateObj._id] && this.namespaceRegEx.test(stateObj._id)) {
-            this.setTopic(stateObj._id, stateObj.native?.topic || topic);
+        // An object without topic keeps the one made from its ID. The topic of a SUBSCRIBE can be written
+        // differently (without the prefix, with a leading "/") and would change it for all clients.
+        const ownTopic = stateObj.native?.topic;
+        if (
+            ownTopic &&
+            typeof ownTopic === 'string' &&
+            !this.id2topic[stateObj._id] &&
+            this.namespaceRegEx.test(stateObj._id)
+        ) {
+            this.setTopic(stateObj._id, ownTopic);
         }
 
         // do not wait for the finish of the function
@@ -2588,7 +2789,8 @@ export default class MQTTServer {
             return client.protocolVersion === 5 ? 0x8f : 0x80;
         }
 
-        const exact = !/[*#+]/.test(id);
+        // the ID of a known topic can contain "#" and "+" ("shelly.0.SHCB-1#3494546B9BEC#1")
+        const exact = !/[*#+]/.test(filter);
         if (exact && !this.topic2id[filter]?.id) {
             // Resolve the topic to a valid ID, the object is created if needed
             try {
@@ -2599,14 +2801,16 @@ export default class MQTTServer {
             if (!this.topic2id[filter]?.id) {
                 return 0x80;
             }
-        } else if (filter.includes('+') && !this.config.dotToUnderscore) {
-            await this.loadDottedTopics();
+        } else if (filter.includes('+')) {
+            await this.loadTopics();
         }
 
         const subs = (client._subs ||= {});
         const subsID = (client._subsID ||= {});
-        if ((this.clients[client.id] ?? this.persistentSessions[client.id])?._subs !== subs) {
-            // the connection ended meanwhile, and its session too
+        const current = this.clients[client.id];
+        if ((current && current !== client) || (current ?? this.persistentSessions[client.id])?._subs !== subs) {
+            // The connection ended meanwhile, and its session too or another connection has taken it over.
+            // That one can already have ended this subscription (MQTT-3.10.4-2).
             return 0x80;
         }
 
@@ -2636,7 +2840,7 @@ export default class MQTTServer {
             this.joinSharedGroup(subscription, client.id);
         }
         this.adapter.log.debug(
-            `Client [${client.id}] subscribes on "${topic}" (${stateId || `RegExp: ${subscription.regex.source}`})`,
+            `Client [${client.id}] subscribes on "${topic}" (${stateId || `RegExp: ${subscription.topicRegex.source}`})`,
         );
 
         // Retain Handling 2: the client does not want the value it already missed, 1: only with a new
@@ -2645,22 +2849,33 @@ export default class MQTTServer {
             return qos;
         }
         this.adapter.setTimeout(() => {
-            if (this.clients[client.id] !== client) {
+            // The session may go on with another connection, or without one for the moment. The client may
+            // also have ended this subscription or replaced it.
+            const receiver = this.clients[client.id] ?? client;
+            const session = this.clients[client.id] ?? this.persistentSessions[client.id];
+            const valid = exact ? subsID[stateId] : subs[topic];
+            if (session?._subs !== subs || !valid) {
                 return;
             }
             // only the values of this filter, not again those of the other subscriptions of the
             // client (MQTT-3.8.4-4)
-            const ids = exact ? [stateId] : Object.keys(this.states).filter(i => this.matches(subscription, i));
+            const ids = (exact ? [stateId] : Object.keys(this.states)).filter(i => {
+                const isCommand = this.isCommand(this.states[i]);
+                return exact
+                    ? !(isCommand && client.protocolVersion === 5)
+                    : this.matchesState(valid, i, isCommand, client.protocolVersion);
+            });
             this.adapter.log.debug(`Client [${client.id}] publishOnSubscribe "${topic}": ${ids.length} state(s)`);
             for (const i of ids) {
                 this.sendState2Client(
-                    client,
+                    receiver,
                     i,
                     this.states[i],
                     this.published[i],
                     !this.config.noRetain,
                     undefined,
-                    'retained',
+                    // with the QoS and the options of this subscription (MQTT-3.8.4-8, MQTT-5.0 3.3.4)
+                    { delivery: 'retained', subscription: valid },
                 );
             }
         }, 200);
@@ -2690,7 +2905,12 @@ export default class MQTTServer {
      */
     private removeSubscription(client: MqttClientConnection, topic: MqttTopic): boolean {
         const { _subs: subs = {}, _subsID: subsID = {} } = client;
-        const id = Object.keys(subsID).find(key => subsID[key].filter === topic);
+        const known = this.topic2id[topic]?.id;
+        const id = subs[topic]
+            ? undefined
+            : known && subsID[known]?.filter === topic
+              ? known
+              : Object.keys(subsID).find(key => subsID[key].filter === topic);
         if (id !== undefined) {
             delete subsID[id];
         } else if (subs[topic]) {
@@ -2823,17 +3043,11 @@ export default class MQTTServer {
         }
         this.states[entry.id] = state;
 
-        const mayReceive = (clientId: string): boolean => this.mayReceive(clientId, state, publish);
-        if (publish.qos) {
-            const payload = message as unknown as string;
-            this.queueForOffline(entry.id, state, publish, retain, mayReceive, payload);
-        }
-
-        // forward the binary to all other subscribed clients (like the onchange path in processTopic)
-        if (this.config.onchange && this.server) {
-            setImmediate(() => {
-                this.forward(entry.id, state, publish, retain, mayReceive);
-            });
+        // forward the bytes to all other subscribed clients, like in processTopic()
+        if (this.server) {
+            setImmediate(() =>
+                this.distribute(entry.id, state, publish, retain, message as unknown as MqttMessage['payload']),
+            );
         }
     }
 
@@ -2850,8 +3064,14 @@ export default class MQTTServer {
         );
     }
 
-    private isTooLong(id: string): boolean {
-        return `${this.adapter.namespace}.${id}`.length > this.config.maxTopicLength;
+    /**
+     * The length of an ID with the namespace. The ID of a known topic already has it.
+     *
+     * @param id The ID of a topic, see topicId()
+     * @returns The number of characters
+     */
+    private fullLength(id: string): number {
+        return (this.namespaceRegEx.test(id) ? id : `${this.adapter.namespace}.${id}`).length;
     }
 
     /**
@@ -2865,7 +3085,7 @@ export default class MQTTServer {
         return (
             !!id &&
             !isIgnoredTopic(id, this.ignoredTopicsRegexes) &&
-            (isBinaryTopic(id, this.binaryTopicsRegexes) || !this.isTooLong(id))
+            (isBinaryTopic(id, this.binaryTopicsRegexes) || !(this.fullLength(id) > this.config.maxTopicLength))
         );
     }
 
@@ -2905,8 +3125,8 @@ export default class MQTTServer {
         }
 
         // If state is unknown => create mqtt.X.topic
-        if (this.isTooLong(id)) {
-            const idLength = `${this.adapter.namespace}.${id}`.length;
+        const idLength = this.fullLength(id);
+        if (idLength > this.config.maxTopicLength) {
             // once per topic, a device repeats its topics with every value
             const text = `Client [${client.id}] Topic name is too long (${idLength} > ${this.config.maxTopicLength} characters, see "Maximum topic name length" in the instance settings) and is ignored: ${id.substring(0, 100)}...`;
             if (!this.tooLongTopics[topic]) {
@@ -2944,52 +3164,28 @@ export default class MQTTServer {
 
         // from here on the ID of the state, with the namespace: "id" is still without it for a new topic
         const stateId = this.topic2id[topic].id;
-        if (qos && Object.values(this.persistentSessions).some(session => !session.connected)) {
-            const parsed = convertMessage(
-                topic,
-                message,
-                this.adapter,
-                this.config.parseCharCodes,
-                this.config.payloadParsing,
-                client.id,
-                this.config.jsonValueAttribute,
-            );
-            const state = parsed.isStateObject
-                ? parsed.message
-                : ({
-                      val: typeof parsed.message === 'object' ? JSON.stringify(parsed.message) : parsed.message,
-                      ack: isAck,
-                  } as ioBroker.State);
-            this.queueForOffline(
-                stateId,
-                state,
-                publish,
-                retain,
-                clientId => this.mayReceive(clientId, state, publish),
-                // what a subscriber would get now, but with the original payload
-                message,
-            );
-        }
-
         await this.processTopic(stateId, topic, message, publish, retain, isAck);
     }
 
     /**
      * Stores a message for a session whose client is not connected.
      *
-     * A MQTT 5 session gets every message that clients published (MQTT-4.5.0-1), at most
-     * MAX_STORED_MESSAGES. For a MQTT 3.1.1 session only the newest one per topic is kept, as always,
-     * because small devices are not made for hundreds of old values. The same applies to values from
-     * ioBroker, which are states and no messages, and to files, because of their size. A message that
-     * was already sent belongs to an exchange that has to be finished, so it is never replaced.
+     * A MQTT 5 session gets every QoS 1/2 message that clients published (MQTT-4.5.0-1), at most
+     * MAX_STORED_MESSAGES and MAX_STORED_BYTES. For a MQTT 3.1.1 session only the newest one per topic
+     * is kept, as always, because small devices are not made for hundreds of old values. The same applies
+     * to QoS 0, to values from ioBroker, which are states and no messages, and to files, because of
+     * their size. A message that was already sent belongs to an exchange that has to be finished, so it is
+     * never replaced.
      *
      * @param session The offline session
      * @param message The message
      */
     private queueForSession(session: PersistentSession, message: MqttMessage): void {
         const messages = session._messages;
-        const isKept = (m: MqttMessage): boolean => session.protocolVersion === 5 && !!m.published && !m.binary;
+        const isKept = (m: MqttMessage): boolean =>
+            session.protocolVersion === 5 && !!m.published && !m.binary && !!m.qos;
         const isWaiting = (m: MqttMessage): boolean => m.cmd === 'publish' && !m.sent;
+        const size = (m: MqttMessage): number => m.payload?.length ?? 0;
 
         if (!isKept(message)) {
             const index = messages.findIndex(m => m.topic === message.topic && isWaiting(m) && !isKept(m));
@@ -3000,17 +3196,26 @@ export default class MQTTServer {
                 // the new one goes to the end, behind the messages that came in between (MQTT-4.6.0-6)
                 messages.splice(index, 1);
             }
-        } else if (messages.filter(isKept).length >= MAX_STORED_MESSAGES) {
-            const index = messages.findIndex(m => isWaiting(m) && isKept(m));
-            if (index !== -1) {
-                messages.splice(index, 1);
-            }
-            if (!session.overflow) {
-                session.overflow = true;
-                this.adapter.log.warn(
-                    `Client [${session.id}] is offline and has more than ${MAX_STORED_MESSAGES} stored messages, the oldest ones are dropped`,
+        } else {
+            while (
+                session.stored &&
+                (session.stored >= MAX_STORED_MESSAGES || session.storedBytes + size(message) > MAX_STORED_BYTES)
+            ) {
+                const [oldest] = messages.splice(
+                    messages.findIndex(m => isWaiting(m) && isKept(m)),
+                    1,
                 );
+                session.stored--;
+                session.storedBytes -= size(oldest);
+                if (!session.overflow) {
+                    session.overflow = true;
+                    this.adapter.log.warn(
+                        `Client [${session.id}] is offline and missed more than ${MAX_STORED_MESSAGES} messages or ${MAX_STORED_BYTES / 1024 / 1024} MB, the oldest ones are dropped`,
+                    );
+                }
             }
+            session.stored++;
+            session.storedBytes += size(message);
         }
         messages.push(message);
     }
@@ -3464,6 +3669,8 @@ export default class MQTTServer {
                                       lastSeen: 0,
                                       lifetime,
                                       protocolVersion: client.protocolVersion,
+                                      stored: 0,
+                                      storedBytes: 0,
                                   }
                                 : undefined;
                         }
@@ -3471,6 +3678,8 @@ export default class MQTTServer {
                         if (session) {
                             session.connected = true;
                             session.overflow = false;
+                            session.stored = 0;
+                            session.storedBytes = 0;
                             session.lifetime = lifetime;
                             session.protocolVersion = client.protocolVersion;
                             this.persistentSessions[client.id] = session;
@@ -3723,16 +3932,18 @@ export default class MQTTServer {
                         );
                     }
 
-                    // remove this message from queue
-                    const frame = client._messages?.find(e => e.cmd === 'publish' && e.messageId === packet.messageId);
+                    const isMeant = (m: MqttMessage): boolean =>
+                        m.cmd === 'publish' && m.messageId === packet.messageId;
+                    // the second one was sent on the last connection, see acknowledged()
+                    const frame =
+                        client._messages.find(isMeant) ?? client._pendingMessages.find(m => m.sent && isMeant(m));
                     if (frame && (packet.reasonCode ?? 0) >= 0x80) {
                         // MQTT 5: the client refused the message; the exchange ends here without
                         // PUBREL and the identifier is free again (MQTT 5 §4.3.3)
                         this.adapter.log.debug(
                             `Client [${client.id}] refused message ${packet.messageId} for "${frame.topic}" (reason 0x${packet.reasonCode!.toString(16)})`,
                         );
-                        client._messages.splice(client._messages.indexOf(frame), 1);
-                        this.flushPending(client);
+                        this.acknowledged(client, packet.messageId);
                     } else if (frame) {
                         // From now on only the PUBREL is repeated, never the PUBLISH (MQTT-4.3.3-1)
                         frame.released = true;
@@ -3769,15 +3980,7 @@ export default class MQTTServer {
                     this.adapter.log.debug(`Client [${client.id}] received pubcomp package ${JSON.stringify(packet)}`);
                 }
 
-                let pos = -1;
-                // remove this message from queue
-                if (client._messages) {
-                    pos = client._messages.findIndex(e => e.cmd === 'publish' && e.messageId === packet.messageId);
-                }
-                if (pos !== -1) {
-                    client._messages.splice(pos, 1);
-                    this.flushPending(client);
-                } else {
+                if (!this.acknowledged(client, packet.messageId)) {
                     this.adapter.log.info(
                         `Client [${client.id}] Received pubcomp for unknown message ID: ${packet.messageId}`,
                     );
@@ -3832,19 +4035,7 @@ export default class MQTTServer {
                     this.adapter.log.debug(`Client [${client.id}] received puback package ${JSON.stringify(packet)}`);
                 }
 
-                // remove this message from queue
-                let pos = -1;
-                // remove this message from queue
-                if (client._messages) {
-                    pos = client._messages.findIndex(e => e.cmd === 'publish' && e.messageId === packet.messageId);
-                }
-                if (pos !== -1) {
-                    this.adapter.log.debug(
-                        `Client [${client.id}] Received puback for ${client.id} message ID: ${packet.messageId}`,
-                    );
-                    client._messages.splice(pos, 1);
-                    this.flushPending(client);
-                } else {
+                if (!this.acknowledged(client, packet.messageId)) {
                     this.adapter.log.info(
                         `Client [${client.id}] Received puback for unknown message ID: ${packet.messageId}`,
                     );

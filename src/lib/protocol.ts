@@ -82,7 +82,7 @@ export function forwardedProperties(
     properties: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
     const names = properties
-        ? [...FORWARDED_PROPERTIES, 'userProperties'].filter(name => properties[name] !== undefined)
+        ? [...FORWARDED_PROPERTIES, 'userProperties'].filter(name => properties[name] != null)
         : [];
     return names.length ? Object.fromEntries(names.map(name => [name, properties![name]])) : undefined;
 }
@@ -99,7 +99,16 @@ function findPropertyError(properties: Record<string, unknown> | undefined, type
     }
     for (const [name, value] of Object.entries(properties)) {
         if (name === 'userProperties') {
+            // a name that was sent more than once has an array of values
+            const texts = Object.entries(value as Record<string, string | string[]>).flat(2);
+            if (texts.some(text => text === null || text.includes('\u0000'))) {
+                return malformed('an invalid user property');
+            }
             continue;
+        }
+        // `mqtt-packet` returns null for a value that is longer than the packet
+        if (value === null) {
+            return malformed(`the property "${name}" with a wrong length`);
         }
         if (!ALLOWED_PROPERTIES[type]?.includes(name)) {
             return malformed(`the property "${name}", which is not allowed there`);

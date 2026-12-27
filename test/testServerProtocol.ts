@@ -435,6 +435,19 @@ describe('MQTT server protocol: shared subscriptions', function () {
         assert.deepStrictEqual(received.sort(), [['offline/2=v'], ['offline/3=v']]);
     });
 
+    it('a session that is expired gets nothing any more', async () => {
+        for (const name of ['sharedExpired', 'sharedValid']) {
+            const client = await persistent(name);
+            await client.subscribe('$share/expired/x/#', 1);
+            client.close();
+        }
+        await wait(50);
+        const { sharedExpired, sharedValid } = broker.server.persistentSessions;
+        sharedExpired.lastSeen -= 61000;
+        await publish('x/1', 'x/2', 'x/3', 'x/4');
+        assert.strictEqual(sharedValid._messages.length, 4);
+    });
+
     it('the same filter as normal subscription and in two groups are three subscriptions', async () => {
         const client = await connect('sharedThree');
         await client.subscribe('three/#', 1, {}, { subscriptionIdentifier: 1 });
@@ -513,13 +526,91 @@ for (const version of [4, 5] as const) {
                 common: {},
                 native: { topic: 'ip/10.0.0.1/temp' },
             });
-            broker.server.dottedTopics = undefined;
+            broker.server.topicsLoaded = undefined;
             const second = await connect();
             await second.subscribe('ip/+/temp');
             broker.server.states[id] = { val: 7, ack: true, from: 'system.adapter.admin.0' };
             broker.server.onStateChange(id, broker.server.states[id]);
             await wait(100);
             assert.ok(second.messages().includes('ip/10.0.0.1/temp=7'));
+        });
+
+        it('a filter that splits a level at a dot does not match', async () => {
+            const client = await connect();
+            await client.subscribe('split/1/#');
+            await client.subscribe('split/+/+');
+            await publish('split/1.2', 'split/1');
+            assert.deepStrictEqual(client.messages(), ['split/1=v']);
+        });
+
+        it('a topic can name the levels of the namespace itself', async () => {
+            const client = await connect();
+            await client.subscribe('+/+/named');
+            await client.subscribe('+/+/other');
+            await publish('mqtt/0/named', 'other');
+            assert.deepStrictEqual(client.messages(), ['mqtt/0/named=v']);
+        });
+
+        it('"*" is an ordinary character', async () => {
+            const client = await connect();
+            await client.subscribe('star/*');
+            await client.subscribe('+/s*r');
+            await publish('star/a', 'star/*', 'star/star', 'star/s*r');
+            assert.deepStrictEqual(client.messages(), ['star/*=v', 'star/s*r=v']);
+        });
+
+        it('a state whose ID has other characters than its topic', async () => {
+            const id = 'shelly.0.SHPLG#12 AB#1.Relay';
+            const topic = 'shelly/0/SHPLG_12 AB_1/Relay';
+            await broker.adapter.setForeignObjectAsync(id, { type: 'state', common: {}, native: {} });
+            broker.server.states[id] = { val: 1, ack: true };
+            for (const filter of [topic, topic, 'shelly/0/SHPLG_12 AB_1/#', 'shelly/+/SHPLG_12 AB_1/+']) {
+                const client = await connect();
+                await client.subscribe(filter);
+                broker.server.onStateChange(id, { val: 2, ack: true, from: 'system.adapter.shelly.0' });
+                await wait(50);
+                assert.deepStrictEqual(client.messages(), [`${topic}=2`], filter);
+                client.close();
+            }
+            if (version === 5) {
+                const client = await connect();
+                await client.subscribe(`$share/g/${topic}`);
+                broker.server.onStateChange(id, { val: 3, ack: true, from: 'system.adapter.shelly.0' });
+                await wait(50);
+                assert.deepStrictEqual(client.messages(), [`${topic}=3`]);
+            }
+        });
+
+        it('a state of another adapter with its own "native.topic"', async () => {
+            const all = await connect();
+            await all.subscribe('#');
+            for (const [id, topic] of [
+                ['mqtt.1.foreign.a', 'foreign/a'],
+                ['other.0.number', 5],
+                ['other.0.object', { a: 1 }],
+            ] as [string, any][]) {
+                await broker.adapter.setForeignObjectAsync(id, { type: 'state', common: {}, native: { topic } });
+                broker.server.onStateChange(id, { val: 1, ack: true, from: 'system.adapter.other.0' });
+            }
+            await wait(50);
+            assert.deepStrictEqual(all.messages(), ['foreign/a=1', 'other/0/number=1', 'other/0/object=1']);
+            const client = await connect();
+            await client.subscribe('foreign/+');
+            broker.server.onStateChange('mqtt.1.foreign.a', { val: 2, ack: true, from: 'system.adapter.mqtt.1' });
+            await wait(50);
+            assert.deepStrictEqual(client.messages(), ['foreign/a=2']);
+        });
+
+        it('a leftover object with the same topic does not get the values', async () => {
+            const id = `mqtt.0.left${version}.1_2.t`;
+            const topic = `left${version}/1.2/t`;
+            await broker.adapter.setForeignObjectAsync(id, { type: 'state', common: {}, native: { topic } });
+            broker.server.topicsLoaded = undefined;
+            const client = await connect();
+            await client.subscribe('+/x');
+            await publish(topic);
+            assert.ok(broker.server.states[`mqtt.0.left${version}.1.2.t`]);
+            assert.strictEqual(broker.server.states[id], undefined);
         });
 
         it('a leading wildcard does not match topics that start with "$"', async () => {
@@ -590,6 +681,163 @@ for (const version of [4, 5] as const) {
     });
 }
 
+describe('MQTT server protocol: the stored value for a new subscription', function () {
+    this.timeout(10000);
+    let broker: Broker;
+
+    before(async () => {
+        broker = await startBroker(++port, { publishOnSubscribe: true });
+    });
+
+    after(() => broker.stop());
+
+    for (const version of [4, 5] as const) {
+        it(`MQTT ${version === 5 ? '5' : '3.1.1'}: has the QoS and the options of this subscription`, async () => {
+            const identifier = (subscriptionIdentifier: number): any =>
+                version === 5 ? { subscriptionIdentifier } : undefined;
+            const client = await broker.connect({ clientId: `stored${version}`, protocolVersion: version });
+            const topic = `stored/${version}`;
+            client.connection.publish({ topic, payload: 'v', qos: 1, messageId: 9, retain: true });
+            await wait(100);
+            await client.subscribe('stored/#', 1, { rh: 2 }, identifier(1));
+            await wait(250);
+            client.received.length = 0;
+            await client.subscribe(topic, 0, {}, identifier(2));
+            await wait(250);
+            assert.deepStrictEqual(
+                client.of('publish').map(packet => [packet.qos, packet.properties?.subscriptionIdentifier]),
+                [[0, version === 5 ? 2 : undefined]],
+            );
+        });
+    }
+
+    it('arrives after the reconnect when the connection breaks right after the SUBSCRIBE', async () => {
+        for (const version of [4, 5] as const) {
+            const session = (): Promise<RawClient> =>
+                broker.connect({
+                    clientId: `storedLater${version}`,
+                    protocolVersion: version,
+                    clean: false,
+                    properties: version === 5 ? { sessionExpiryInterval: 60 } : undefined,
+                });
+            let client = await session();
+            client.connection.publish({ topic: 'stored/later', payload: 'v', qos: 1, messageId: 1, retain: true });
+            await wait(100);
+            await client.subscribe('stored/later', 1);
+            client.close();
+            await wait(250);
+            client = await session();
+            await wait(250);
+            assert.deepStrictEqual(client.messages(), ['stored/later=v']);
+        }
+    });
+
+    it('is not sent after an UNSUBSCRIBE', async () => {
+        const client = await broker.connect({ clientId: 'storedNot' });
+        client.connection.publish({ topic: 'stored/not', payload: 'v', qos: 0, retain: true });
+        await wait(100);
+        await client.subscribe('stored/#');
+        client.connection.unsubscribe({ messageId: 1, unsubscriptions: ['stored/#'] });
+        await wait(250);
+        assert.deepStrictEqual(client.messages(), []);
+    });
+});
+
+describe('MQTT server protocol: prefix for all topics', function () {
+    this.timeout(10000);
+    let broker: Broker;
+    let count = 0;
+
+    const messagesOf = async (filter: string, ...topics: string[]): Promise<string[]> => {
+        const client = await broker.connect({ clientId: `prefix${++count}`, protocolVersion: count % 2 ? 4 : 5 });
+        await client.subscribe(filter);
+        for (const topic of topics) {
+            const publisher = await broker.connect({ clientId: 'prefixPublisher' });
+            publisher.connection.publish({ topic, payload: 'v', qos: 0, retain: false });
+        }
+        await wait(100);
+        client.close();
+        return client.messages();
+    };
+
+    before(async () => {
+        broker = await startBroker(++port, { prefix: 'iob/', publishOnSubscribe: false });
+    });
+
+    after(() => broker.stop());
+
+    it('a filter is compared with the whole topic', async () => {
+        const topics = ['iob/a', 'iob/a/b', 'iob/$dev/a'];
+        for (const [filter, expected] of [
+            ['+/a', ['iob/a']],
+            ['+/+', ['iob/a']],
+            ['+/a/b', ['iob/a/b']],
+            ['iob/+/+/+', []],
+            ['/+/+/+', []],
+            ['#', topics],
+            ['iob/a/#', ['iob/a', 'iob/a/b']],
+            // without the prefix, which the broker accepts too
+            ['a/#', ['iob/a', 'iob/a/b']],
+        ] as [string, string[]][]) {
+            for (const round of [1, 2]) {
+                assert.deepStrictEqual(
+                    await messagesOf(filter, ...topics),
+                    expected.map(topic => `${topic}=v`),
+                    `${filter}, ${round}`,
+                );
+            }
+        }
+    });
+
+    it('a SUBSCRIBE without the prefix does not change the topic for the others', async () => {
+        const id = 'mqtt.0.lamp';
+        await broker.adapter.setForeignObjectAsync(id, { type: 'state', common: {}, native: {} });
+        const all = await broker.connect({ clientId: 'prefixAll' });
+        await all.subscribe('iob/#');
+        await messagesOf('lamp');
+        broker.server.onStateChange(id, { val: 1, ack: true, from: 'system.adapter.admin.0' });
+        await wait(50);
+        assert.deepStrictEqual(all.messages(), ['iob/lamp=1']);
+    });
+});
+
+describe('MQTT server protocol: different topics for set and get', function () {
+    this.timeout(10000);
+    let broker: Broker;
+
+    before(async () => {
+        broker = await startBroker(++port, { extraSet: true });
+    });
+
+    after(() => broker.stop());
+
+    it('a MQTT 5 client gets a command only if its filter matches the "/set" topic', async () => {
+        const publisher = await broker.connect({ clientId: 'setPublisher' });
+        for (const [filter, topic, mqtt5, mqtt3] of [
+            ['set/lamp', 'set/lamp/set', [], ['set/lamp/set=v']],
+            ['set/+', 'set/lamp/set', [], ['set/lamp/set=v']],
+            ['set/lamp/set', 'set/lamp/set', ['set/lamp/set=v'], ['set/lamp/set=v']],
+            ['set/+/x/set', 'set/1.2/x/set', ['set/1.2/x/set=v'], ['set/1.2/x/set=v']],
+            ['set/+', 'set/lamp', ['set/lamp=v'], ['set/lamp=v']],
+        ] as [string, string, string[], string[]][]) {
+            for (const [name, version, subscribed, expected] of [
+                ['normal5', 5, filter, mqtt5],
+                ['shared5', 5, `$share/g/${filter}`, mqtt5],
+                ['normal4', 4, filter, mqtt3],
+            ] as [string, 4 | 5, string, string[]][]) {
+                const client = await broker.connect({ clientId: `set${name}`, protocolVersion: version });
+                await client.subscribe(subscribed, 0, { rh: 2 });
+                await wait(210);
+                client.received.length = 0;
+                publisher.connection.publish({ topic, payload: 'v', qos: 0, retain: false });
+                await wait(50);
+                assert.deepStrictEqual(client.messages(), expected, `${name} ${filter}`);
+                client.close();
+            }
+        }
+    });
+});
+
 describe('MQTT server protocol: No Local', function () {
     this.timeout(10000);
     let broker: Broker;
@@ -647,6 +895,23 @@ describe('MQTT server protocol: packets that are not allowed', function () {
         ['PUBLISH with two content types', 0x82, publish({ properties: { contentType: ['a', 'b'] } })],
         ['PUBLISH with a wildcard in the response topic', 0x82, publish({ properties: { responseTopic: 'a/+' } })],
         [
+            'PUBLISH with a null character in a user property',
+            0x81,
+            publish({ properties: { userProperties: { a: 'b\u0000' } } }),
+        ],
+        [
+            // the broker passed it on as null, which ended the connections of the subscribers
+            'PUBLISH with a content type longer than the packet',
+            0x81,
+            (connection: any) => connection.stream.write(Buffer.from([0x30, 7, 0, 1, 0x61, 3, 0x03, 0, 9])),
+        ],
+        [
+            'PUBLISH with a user property longer than the packet',
+            0x81,
+            (connection: any) =>
+                connection.stream.write(Buffer.from([0x30, 10, 0, 1, 0x61, 6, 0x26, 0, 1, 0x78, 0, 9])),
+        ],
+        [
             'SUBSCRIBE with a property of another packet',
             0x81,
             (connection: any) => connection.stream.write(Buffer.from([0x82, 9, 0, 1, 2, 0x01, 1, 0, 1, 0x61, 0])),
@@ -690,6 +955,21 @@ describe('MQTT server protocol: packets that are not allowed', function () {
         }
         assert.strictEqual(client.isClosed(), false);
         assert.strictEqual(broker.server.clients[`invalid${count}`]._messages.length, 0);
+    });
+
+    it('every message of a topic with the maximum length is accepted, not only the first', async () => {
+        const client = await connect(5);
+        const topic = `invalid/${'x'.repeat(60 - 'mqtt.0.invalid.'.length)}`;
+        for (let i = 1; i <= 3; i++) {
+            publish({ topic, qos: 1, messageId: i })(client.connection);
+            await wait(50);
+        }
+        publish({ topic: `${topic}x`, qos: 1, messageId: 4 })(client.connection);
+        await wait(50);
+        assert.deepStrictEqual(
+            client.of('puback').map(packet => packet.reasonCode),
+            [0, 0, 0, 0x90],
+        );
     });
 
     it('MQTT 3.1.1: the device stays connected, but the broker does not send an invalid topic', async () => {
@@ -1003,9 +1283,17 @@ describe('MQTT server protocol: what only MQTT 5 clients get', function () {
         client.close();
         await wait(50);
         const session = broker.server.persistentSessions.only5Limit;
-        const message = { cmd: 'publish', published: true, topic: 'only5/limit', qos: 1, ts: 1 };
+        const store = (payload: string, qos = 1): void =>
+            broker.server.queueForSession(session, {
+                cmd: 'publish',
+                published: true,
+                topic: 'only5/limit',
+                qos,
+                ts: Date.now(),
+                payload,
+            });
         for (let i = 0; i < 1000; i++) {
-            session._messages.push({ ...message, payload: i });
+            store(`${i}`);
         }
         const warnings: string[] = [];
         const { warn } = broker.adapter.log;
@@ -1013,9 +1301,389 @@ describe('MQTT server protocol: what only MQTT 5 clients get', function () {
         publish(watcher, 'only5/limit', 'a');
         publish(watcher, 'only5/limit', 'b');
         await wait(100);
-        broker.adapter.log.warn = warn;
         assert.strictEqual(session._messages.length, 1000);
-        assert.strictEqual(session._messages[0].payload, 2);
+        assert.strictEqual(session._messages[0].payload, '2');
+
+        // QoS 0 does not push out the others, only the newest one is kept
+        store('zero1', 0);
+        store('zero2', 0);
+        assert.strictEqual(session._messages.length, 1001);
+        assert.strictEqual(session._messages[0].payload, '2');
+
+        // at most 10 MB
+        const large = 'x'.repeat(3 * 1024 * 1024);
+        for (let i = 0; i < 5; i++) {
+            store(`${i}${large}`);
+        }
+        broker.adapter.log.warn = warn;
+        assert.deepStrictEqual(
+            session._messages.map((m: any) => m.payload.substring(0, 5)),
+            ['zero2', '2xxxx', '3xxxx', '4xxxx'],
+        );
         assert.strictEqual(warnings.length, 1);
+    });
+
+    it('the payload exactly as it was published', async () => {
+        for (const version of [4, 5] as const) {
+            const client = await connect(`only5Payload${version}`, version);
+            await client.subscribe('only5/payload/#');
+            publish(watcher, `only5/payload/${version}`, '1.0');
+            publish(watcher, `only5/payload/${version}`, '{"val": 5, "ack": true}');
+            await wait(100);
+            assert.deepStrictEqual(
+                client.of('publish').map(packet => packet.payload.toString()),
+                version === 5 ? ['1.0', '{"val": 5, "ack": true}'] : ['1', '5'],
+            );
+            client.close();
+        }
+    });
+});
+
+// The database needs a moment, and a client can come or go just then (MQTT-4.5.0-1)
+describe('MQTT server protocol: a connection ends or begins while a message is processed', function () {
+    this.timeout(20000);
+    let broker: Broker;
+    let publisher: RawClient;
+    let messageId = 1;
+
+    const session = (clientId: string, version: 4 | 5, options?: Partial<RawClientOptions>): Promise<RawClient> =>
+        broker.connect({
+            clientId,
+            protocolVersion: version,
+            clean: false,
+            properties: version === 5 ? { sessionExpiryInterval: 60 } : undefined,
+            ...options,
+        });
+
+    const publish = (topic: string, payload: string, options?: Record<string, any>): void =>
+        publisher.connection.publish({ topic, payload, qos: 1, messageId: messageId++, retain: false, ...options });
+
+    /** Lets a function of the adapter take some time */
+    function slow(name: string, ms: number): void {
+        const original = broker.adapter[name].bind(broker.adapter);
+        broker.adapter[name] = async (...args: any[]) => {
+            await wait(ms);
+            return original(...args);
+        };
+    }
+
+    before(async () => {
+        broker = await startBroker(++port, { sendInterval: 5, binaryTopics: 'meanwhile/file' });
+        publisher = await broker.connect({ clientId: 'meanwhilePublisher', protocolVersion: 5 });
+        slow('setForeignStateAsync', 40);
+        slow('getForeignObject', 40);
+        slow('getObjectAsync', 10);
+    });
+
+    after(() => broker.stop());
+
+    for (const version of [4, 5] as const) {
+        const name = version === 5 ? 'MQTT 5' : 'MQTT 3.1.1';
+
+        for (const qos of [1, 2] as const) {
+            it(`${name}, QoS ${qos}: the message arrives once`, async () => {
+                const id = `meanwhile${version}${qos}`;
+                const topic = `meanwhile/${version}/${qos}`;
+                let client = await session(id, version);
+                await client.subscribe(topic, qos);
+                publish(topic, 'known', { qos: 0, messageId: undefined });
+                await wait(300);
+                publish(topic, 'client goes');
+                await wait(20);
+                client.close();
+                await wait(100);
+                client = await session(id, version);
+                await wait(250);
+                assert.deepStrictEqual(client.messages(), [`${topic}=client goes`]);
+
+                client.close();
+                await wait(50);
+                publish(topic, 'client comes');
+                await wait(20);
+                client = await session(id, version);
+                await wait(250);
+                assert.deepStrictEqual(client.messages(), [`${topic}=client comes`]);
+            });
+        }
+
+        it(`${name}: a value whose topic is looked up meanwhile arrives once`, async () => {
+            for (const online of [false, true]) {
+                const id = `meanwhile.0.lookup${version}${online}`;
+                await broker.adapter.setForeignObjectAsync(id, { type: 'state', common: {}, native: {} });
+                const old = await session(`lookup${version}${online}`, version);
+                await old.subscribe('meanwhile/0/#', 1);
+                if (!online) {
+                    old.close();
+                    await wait(50);
+                }
+                broker.server.onStateChange(id, { val: 1, ack: true, from: 'system.adapter.admin.0' });
+                await wait(20);
+                const client = await session(`lookup${version}${online}`, version);
+                await wait(200);
+                broker.server.onStateChange(id, { val: 2, ack: true, from: 'system.adapter.admin.0' });
+                await wait(50);
+                const topic = `meanwhile/0/lookup${version}${online}`;
+                assert.deepStrictEqual(client.messages(), [`${topic}=1`, `${topic}=2`]);
+                assert.deepStrictEqual(old.messages(), []);
+            }
+        });
+
+        it(`${name}: an acknowledgement that comes before the repetition ends the exchange`, async () => {
+            for (const qos of [1, 2] as const) {
+                const topic = `meanwhile/${version}/ack${qos}`;
+                let client = await session(`ack${version}${qos}`, version, { ack: false });
+                await client.subscribe(topic, qos);
+                publish(topic, 'v', { qos });
+                publisher.connection.pubrel({ messageId: messageId - 1 });
+                await wait(150);
+                const { messageId: sent } = client.of('publish')[0];
+                client.close();
+                await wait(50);
+                client = await session(`ack${version}${qos}`, version, {
+                    ack: false,
+                    afterConnect: connection => connection[qos === 1 ? 'puback' : 'pubrec']({ messageId: sent }),
+                });
+                await wait(20);
+                if (qos === 2) {
+                    client.connection.pubcomp({ messageId: sent });
+                }
+                await wait(200);
+                assert.deepStrictEqual(
+                    client.received.map(packet => packet.cmd),
+                    qos === 1 ? ['connack'] : ['connack', 'pubrel'],
+                );
+                assert.strictEqual(broker.server.clients[`ack${version}${qos}`]._messages.length, 0);
+            }
+        });
+
+        it(`${name}: a SUBSCRIBE of the old connection does not undo the UNSUBSCRIBE of the new one`, async () => {
+            const topic = `meanwhile/${version}/undo`;
+            const old = await session(`undo${version}`, version);
+            void old.subscribe(topic, 1);
+            await wait(5);
+            const client = await session(`undo${version}`, version);
+            client.connection.unsubscribe({ messageId: 1, unsubscriptions: [topic] });
+            await wait(100);
+            publish(topic, 'v');
+            await wait(150);
+            assert.deepStrictEqual(client.messages(), []);
+        });
+    }
+
+    it('MQTT 5: an own message is stored when the client says goodbye right after it', async () => {
+        let client = await session('goodbye', 5);
+        await client.subscribe('meanwhile/goodbye', 1);
+        const own = { topic: 'meanwhile/goodbye', payload: 'v', qos: 1, messageId: 1, retain: false };
+        client.connection.publish(own);
+        client.connection.disconnect({ reasonCode: 0 });
+        await wait(200);
+        client = await session('goodbye', 5);
+        await wait(200);
+        assert.deepStrictEqual(client.messages(), ['meanwhile/goodbye=v']);
+    });
+
+    it('MQTT 3.1.1: a device with a bad connection does not get all old values of a topic', async () => {
+        const root = 'meanwhile/bad';
+        let client = await session('bad', 4);
+        await client.subscribe(`${root}/#`, 1);
+        client.close();
+        await wait(50);
+        for (let i = 0; i < 30; i++) {
+            publish(`${root}/${i}`, 'v');
+        }
+        await wait(300);
+        client = await session('bad', 4);
+        for (const val of ['1', '2', '3']) {
+            publish(`${root}/cmd`, val);
+        }
+        await wait(150);
+        client.close();
+        assert.ok(!client.messages().some(m => m.startsWith(`${root}/cmd`)), 'the stored messages come first');
+        await wait(50);
+        client = await session('bad', 4);
+        await wait(400);
+        assert.deepStrictEqual(
+            client.messages().filter(m => m.startsWith(`${root}/cmd`)),
+            [`${root}/cmd=3`],
+        );
+    });
+
+    it('files of one topic that follow each other quickly all arrive', async () => {
+        const client = await session('files', 5);
+        await client.subscribe('meanwhile/file', 1);
+        publish('meanwhile/file', 'first');
+        await wait(200);
+        for (const content of ['a', 'b', 'c']) {
+            publish('meanwhile/file', content);
+        }
+        await wait(200);
+        assert.deepStrictEqual(
+            client.messages(),
+            ['first', 'a', 'b', 'c'].map(content => `meanwhile/file=${content}`),
+        );
+    });
+});
+
+describe('MQTT server protocol: a state change that comes back from the database', function () {
+    this.timeout(10000);
+
+    for (const config of [
+        { onchange: true },
+        { onchange: true, extraSet: true },
+        { onchange: false },
+        { onchange: false, sendAckToo: true },
+    ]) {
+        it(`does not change or repeat a message (${JSON.stringify(config)})`, async () => {
+            const broker = await startBroker(++port, config);
+            const { adapter, server } = broker;
+            // like main.ts and js-controller do it
+            const write = adapter.setForeignStateAsync.bind(adapter);
+            adapter.setForeignStateAsync = async (id: string, state: ioBroker.State) => {
+                await write(id, state);
+                setTimeout(() => {
+                    if (!('sendAckToo' in config) && state.ack) {
+                        return;
+                    }
+                    const before = server.states[id];
+                    server.states[id] = { ...state, from: 'system.adapter.mqtt.0' };
+                    if (!config.onchange || before?.val !== state.val || before?.ack !== state.ack) {
+                        server.onStateChange(id, server.states[id]);
+                    }
+                }, 10);
+            };
+            const topic = config.extraSet ? 'back/a/set' : 'back/a';
+            const [a, b] = await Promise.all(
+                ['backA', 'backB'].map(clientId => broker.connect({ clientId, protocolVersion: 5 })),
+            );
+            await a.subscribe(topic, 1, { nl: true, rap: true });
+            await b.subscribe(topic, 1, { nl: true, rap: true });
+            const publish = (client: RawClient, payload: string, qos: 0 | 1, retain: boolean): void =>
+                client.connection.publish({
+                    topic,
+                    payload,
+                    qos,
+                    retain,
+                    messageId: qos ? Number(payload) : undefined,
+                    properties: { correlationData: Buffer.from(payload) },
+                });
+            publish(a, '1', 1, false);
+            publish(a, '2', 0, true);
+            publish(b, '3', 1, false);
+            await wait(150);
+            const received = (client: RawClient): any[] =>
+                client
+                    .of('publish')
+                    .map(p => [p.payload.toString(), p.properties.correlationData.toString(), p.qos, p.retain]);
+            assert.deepStrictEqual(received(b), [
+                ['1', '1', 1, false],
+                ['2', '2', 0, true],
+            ]);
+            assert.deepStrictEqual(received(a), [['3', '3', 1, false]]);
+            await broker.stop();
+        });
+    }
+});
+
+// Devices and apps in use can rely on it, so it stays although a MQTT 3.1.1 client else gets no own messages
+describe('MQTT server protocol: own messages of a MQTT 3.1.1 client', function () {
+    this.timeout(10000);
+
+    for (const { config, expected } of [
+        { config: { onchange: true, sendAckToo: true }, expected: [] },
+        { config: { onchange: false, sendAckToo: false }, expected: [] },
+        // every published state, but not the excluded one
+        { config: { onchange: false, sendAckToo: true }, expected: ['own/a=1', 'own/a=1'] },
+    ]) {
+        it(`${JSON.stringify(config)}: ${expected.length ? 'come back once' : 'do not come back'}`, async () => {
+            const broker = await startBroker(++port, { ...config, publish: 'mqtt.0.*, !mqtt.0.own.hidden' });
+            const [a, b] = await Promise.all(['ownA', 'ownB'].map(clientId => broker.connect({ clientId })));
+            await a.subscribe('own/#', 1);
+            await b.subscribe('own/#', 1);
+            for (const [index, topic] of ['own/a', 'own/a', 'own/hidden'].entries()) {
+                a.connection.publish({ topic, payload: '1', qos: 1, messageId: index + 1, retain: false });
+            }
+            await wait(100);
+            assert.deepStrictEqual(a.messages(), expected);
+            assert.deepStrictEqual(b.messages(), ['own/a=1', 'own/a=1', 'own/hidden=1']);
+            await broker.stop();
+        });
+    }
+
+    it('an offline client gets every published state, also with QoS 0 and with the value of ioBroker', async () => {
+        for (const sendAckToo of [false, true]) {
+            const broker = await startBroker(++port, {
+                onchange: false,
+                sendAckToo,
+                publish: 'mqtt.0.*',
+                binaryTopics: 'own/file',
+                sendInterval: 5,
+            });
+            const publisher = await broker.connect({ clientId: 'ownPublisher' });
+            const client = await broker.connect({ clientId: 'ownOffline', clean: false });
+            await client.subscribe('own/#', 1);
+            client.close();
+            await wait(50);
+            publisher.connection.publish({ topic: 'own/a', payload: '1.0', qos: 0, retain: false });
+            publisher.connection.publish({ topic: 'own/b', payload: '1.0', qos: 1, messageId: 1, retain: false });
+            publisher.connection.publish({ topic: 'own/file', payload: 'f', qos: 1, messageId: 2, retain: false });
+            await wait(50);
+            const again = await broker.connect({ clientId: 'ownOffline', clean: false });
+            await wait(150);
+            assert.deepStrictEqual(
+                again.messages().sort(),
+                sendAckToo ? ['own/a=1', 'own/b=1', 'own/file=f'] : ['own/b=1.0', 'own/file=f'],
+            );
+            await broker.stop();
+        }
+    });
+
+    it('a state sent with "sendState2Client" arrives, also one that a client published', async () => {
+        const broker = await startBroker(++port);
+        const client = await broker.connect({ clientId: 'ownSent' });
+        await client.subscribe('own/#', 1);
+        client.connection.publish({ topic: 'own/sent', payload: '5', qos: 0, retain: false });
+        await wait(100);
+        broker.server.sendState('mqtt.0.own.sent', { val: 5, ack: true, from: 'system.adapter.mqtt.0' });
+        await wait(100);
+        assert.deepStrictEqual(client.messages(), ['own/sent=5']);
+        await broker.stop();
+    });
+});
+
+describe('MQTT server protocol: the instance stops', function () {
+    this.timeout(10000);
+
+    it('a delayed will is not published, and no connection stays open', async () => {
+        const broker = await startBroker(++port);
+        const { server } = broker;
+        const will = { topic: 'stop/will', payload: 'offline', qos: 0, retain: false };
+        await broker.connect({
+            clientId: 'stopWill',
+            protocolVersion: 5,
+            properties: { sessionExpiryInterval: 60 },
+            will: { ...will, properties: { willDelayInterval: 30 } },
+        });
+        await broker.connect({
+            clientId: 'stopWillNow',
+            protocolVersion: 5,
+            will: { ...will, topic: 'stop/now', properties: { willDelayInterval: 30 } },
+        });
+        // this one does not read any more and was taken over
+        const stuck = await broker.connect({ clientId: 'stopStuck' });
+        stuck.connection.stream.pause();
+        const connection = server.clients.stopStuck;
+        for (let i = 0; i < 100; i++) {
+            connection.publish({ topic: 'stuck', payload: 'x'.repeat(200000), qos: 0, retain: false });
+        }
+        await broker.connect({ clientId: 'stopStuck' });
+        await wait(50);
+        assert.strictEqual(connection.stream.destroyed, false);
+
+        await new Promise<void>(resolve => server.destroy(() => resolve()));
+        assert.strictEqual(connection.stream.destroyed, true);
+        await wait(100);
+        assert.strictEqual(server.states['mqtt.0.stop.will']?.val, undefined);
+        // its session ended with the connection, so the will is due (MQTT-5.0 3.1.3.2.2)
+        assert.strictEqual(server.states['mqtt.0.stop.now']?.val, 'offline');
     });
 });
