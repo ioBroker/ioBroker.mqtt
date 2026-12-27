@@ -271,6 +271,9 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Server mode: a topic without a value is no longer sent as an empty message on subscribe, which means "deleted" in MQTT
 - (@Schimi1983) Server mode, MQTT 5: shared subscriptions (`$share/...`) continue after a reconnect, a message for offline members is stored only once, and the same filter can be subscribed normally and in several groups
 - (@Schimi1983) Server mode, MQTT 5: "No Local" no longer holds back changes made in ioBroker shortly after an own message, and "Publish own states on connect" respects "Retain Handling"
+- (@Schimi1983) Server mode, MQTT 5: a client that sends packets the standard does not allow is disconnected with the reason, and a message that is dropped (ignored or too long topic) is no longer confirmed as delivered
+- (@Schimi1983) Server mode: a topic with `+` or `#` in its name is forwarded with `_` instead, and `sendMessage2Client` refuses such a topic. Other clients end the connection when they receive one
+- (@Schimi1983) Server mode, WebSocket: the subprotocol `mqtt` is confirmed when a client offers several ones
 
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)

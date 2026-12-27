@@ -612,3 +612,142 @@ describe('MQTT server protocol: No Local', function () {
         assert.deepStrictEqual(client.messages(), ['noLocal/a=2']);
     });
 });
+
+describe('MQTT server protocol: packets that are not allowed', function () {
+    this.timeout(10000);
+    let broker: Broker;
+    let watcher: RawClient;
+    let count = 0;
+
+    const connect = (protocolVersion: 4 | 5): Promise<RawClient> =>
+        broker.connect({ clientId: `invalid${++count}`, protocolVersion });
+
+    before(async () => {
+        broker = await startBroker(++port, { ignoredTopics: 'ignored/#', maxTopicLength: 60 });
+        watcher = await connect(4);
+        await watcher.subscribe('#');
+    });
+
+    after(() => broker.stop());
+
+    const publish = (options: Record<string, any>) => (connection: any) =>
+        connection.publish({ topic: 'invalid/a', payload: 'v', qos: 0, retain: false, ...options });
+
+    for (const [name, reasonCode, send] of [
+        ['PUBLISH with a wildcard in the topic', 0x82, publish({ topic: 'invalid/#' })],
+        ['PUBLISH without topic', 0x82, publish({ topic: '' })],
+        ['PUBLISH with an unknown topic alias', 0x82, publish({ topic: '', properties: { topicAlias: 3 } })],
+        ['PUBLISH with a null character in the topic', 0x81, publish({ topic: 'invalid/\u0000' })],
+        ['PUBLISH with QoS 1 and packet identifier 0', 0x82, publish({ qos: 1, messageId: 0 })],
+        ['PUBLISH with a subscription identifier', 0x81, publish({ properties: { subscriptionIdentifier: 1 } })],
+        ['PUBLISH with two content types', 0x82, publish({ properties: { contentType: ['a', 'b'] } })],
+        ['PUBLISH with a wildcard in the response topic', 0x82, publish({ properties: { responseTopic: 'a/+' } })],
+        [
+            'SUBSCRIBE with a property of another packet',
+            0x81,
+            (connection: any) => connection.stream.write(Buffer.from([0x82, 9, 0, 1, 2, 0x01, 1, 0, 1, 0x61, 0])),
+        ],
+        [
+            'UNSUBSCRIBE without topic filter',
+            0x82,
+            (connection: any) => connection.stream.write(Buffer.from([0xa2, 3, 0, 1, 0])),
+        ],
+        ['SUBACK', 0x82, (connection: any) => connection.suback({ messageId: 1, granted: [0] })],
+    ] as [string, number, (connection: any) => void][]) {
+        it(`MQTT 5: ${name} ends the connection with 0x${reasonCode.toString(16)}`, async () => {
+            const client = await connect(5);
+            send(client.connection);
+            await wait(100);
+            assert.deepStrictEqual(
+                client.received.map(packet => [packet.cmd, packet.reasonCode]),
+                [
+                    ['connack', 0],
+                    ['disconnect', reasonCode],
+                ],
+            );
+            assert.strictEqual(client.isClosed(), true);
+        });
+    }
+
+    it('MQTT 5: a message that is dropped is not confirmed as a success', async () => {
+        const client = await connect(5);
+        const topics = ['invalid/ok', 'ignored/a', `invalid/${'x'.repeat(80)}`, '/'];
+        topics.forEach((topic, i) => {
+            publish({ topic, qos: 1, messageId: 10 + i })(client.connection);
+            publish({ topic, qos: 2, messageId: 20 + i })(client.connection);
+        });
+        await wait(200);
+        for (const cmd of ['puback', 'pubrec']) {
+            assert.deepStrictEqual(
+                client.of(cmd).map(packet => packet.reasonCode),
+                [0x00, 0x90, 0x90, 0x90],
+                cmd,
+            );
+        }
+        assert.strictEqual(client.isClosed(), false);
+        assert.strictEqual(broker.server.clients[`invalid${count}`]._messages.length, 0);
+    });
+
+    it('MQTT 3.1.1: the device stays connected, but the broker does not send an invalid topic', async () => {
+        const client = await connect(4);
+        publish({ topic: 'invalid/a#1', payload: 'old device', qos: 1, messageId: 1 })(client.connection);
+        await wait(200);
+        assert.strictEqual(client.isClosed(), false);
+        assert.strictEqual(client.of('puback').length, 1);
+        assert.ok(watcher.messages().includes('invalid/a_1=old device'), watcher.messages().join());
+    });
+
+    it('sendMessage2Client does not send a topic with a wildcard', async () => {
+        const before = watcher.messages().length;
+        broker.server.onMessage('invalid/+', 'v', false);
+        broker.server.onMessage('invalid/send', 'v', false);
+        await wait(100);
+        assert.deepStrictEqual(watcher.messages().slice(before), ['invalid/send=v']);
+    });
+
+    it('MQTT 5: overlapping subscriptions with the same identifier give it once for each of them', async () => {
+        const client = await connect(5);
+        await client.subscribe('invalid/#', 0, {}, { subscriptionIdentifier: 5 });
+        await client.subscribe('invalid/+', 0, {}, { subscriptionIdentifier: 5 });
+        publish({ topic: 'invalid/twice' })(client.connection);
+        broker.server.onMessage('invalid/twice', 'v', false);
+        await wait(100);
+        broker.server.onMessage('invalid/twice', 'v', true);
+        await wait(100);
+        const messages = client.of('publish');
+        assert.ok(messages.length >= 2);
+        for (const message of messages) {
+            assert.deepStrictEqual(message.properties.subscriptionIdentifier, [5, 5]);
+            assert.strictEqual(message.retain, false, 'a message that is forwarded is not a retained one');
+        }
+    });
+});
+
+describe('MQTT server protocol: WebSocket', function () {
+    this.timeout(10000);
+    const WebSocket = require('ws');
+    let broker: Broker;
+
+    before(async () => {
+        broker = await startBroker(++port, { webSocket: true });
+    });
+
+    after(() => broker.stop());
+
+    for (const [offered, expected] of [
+        [['chat', 'mqtt'], 'mqtt'],
+        [['mqttv3.1', 'mqtt'], 'mqtt'],
+        [['mqttv3.1'], 'mqttv3.1'],
+        [[], ''],
+    ] as [string[], string][]) {
+        it(`"${offered.join()}" is answered with "${expected}" (MQTT-6.0.0-4)`, async () => {
+            const socket = new WebSocket(`ws://127.0.0.1:${port + 1}`, offered);
+            await new Promise((resolve, reject) => {
+                socket.on('open', resolve);
+                socket.on('error', reject);
+            });
+            assert.strictEqual(socket.protocol, expected);
+            socket.terminate();
+        });
+    }
+});

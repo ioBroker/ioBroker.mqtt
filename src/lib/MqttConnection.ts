@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import type { Duplex } from 'node:stream';
 import { generate, parser as createParser, writeToStream, type Packet, type Parser } from 'mqtt-packet';
+import { findPacketError, type ProtocolError } from './protocol';
 
 /** MQTT protocol levels: 3 = MQTT 3.1, 4 = MQTT 3.1.1, 5 = MQTT 5.0 */
 export type MqttProtocolVersion = 3 | 4 | 5;
@@ -122,7 +123,7 @@ export default class MqttConnection extends EventEmitter {
             if (this.violated) {
                 return;
             }
-            if (!this.actsAsClient && this.violatesConnectOrder(packet)) {
+            if (!this.actsAsClient && this.violatesProtocol(packet)) {
                 return;
             }
             if (packet.cmd === 'connect') {
@@ -186,30 +187,35 @@ export default class MqttConnection extends EventEmitter {
     }
 
     /**
-     * Enforces that a connection starts with exactly one CONNECT. Any other packet before it, and a
-     * second CONNECT, are protocol violations after which the connection is closed (MQTT-3.1.0-1,
-     * MQTT-3.1.0-2). A MQTT 5 client is told why with DISCONNECT 0x82 (protocol error).
+     * Enforces that a connection starts with exactly one CONNECT, and that a MQTT 5 client only sends
+     * what the standard allows. Otherwise the connection is closed (MQTT-3.1.0-1, MQTT-3.1.0-2,
+     * MQTT-4.13.1-1). A MQTT 5 client is told why with a DISCONNECT.
      *
      * @param packet The received packet
-     * @returns true if the packet violates the order and the connection was closed
+     * @returns true if the packet violates the protocol and the connection was closed
      */
-    private violatesConnectOrder(packet: Packet): boolean {
+    private violatesProtocol(packet: Packet): boolean {
+        let error: ProtocolError | null = null;
         if (packet.cmd === 'connect') {
             if (!this.connectReceived) {
+                // the CONNECT itself is checked by the server, it is answered with a CONNACK
                 this.connectReceived = true;
                 return false;
             }
-        } else if (this.connectReceived) {
+            error = { reasonCode: 0x82, reason: 'second CONNECT' };
+        } else if (!this.connectReceived) {
+            error = { reasonCode: 0x82, reason: `${packet.cmd} before CONNECT` };
+        } else if (this.protocolVersion === 5) {
+            error = findPacketError(packet);
+        }
+        if (!error) {
             return false;
         }
 
         this.violated = true;
-        const reason = packet.cmd === 'connect' ? 'second CONNECT' : `${packet.cmd} before CONNECT`;
-        if (this.connectReceived) {
-            this.disconnect({ reasonCode: 0x82 }); // protocol error, MQTT 5 only
-        }
+        this.disconnect({ reasonCode: error.reasonCode });
         this.close();
-        this.emit('error', new Error(`Protocol violation: ${reason}`));
+        this.emit('error', new Error(`Protocol violation: ${error.reason}`));
         return true;
     }
 

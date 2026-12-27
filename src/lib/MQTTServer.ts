@@ -23,6 +23,7 @@ import {
 } from './common';
 import type { ScramError } from './scram';
 import { createSalt, saltPassword, ScramExchange, SCRAM_SHA_256 } from './scram';
+import { findConnectError, hasWildcard } from './protocol';
 import { trackLogin, type RejectedLogin } from './health';
 import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
 import { createServer as createHttpServer, type Server as HttpServer } from 'node:http';
@@ -183,58 +184,16 @@ type SubscribePacket = {
 };
 type UnsubscribePacket = { messageId: number; unsubscriptions: MqttTopic[] };
 
-/** What a CONNECT carries, as far as it can break the protocol */
-type ConnectOptions = {
-    will?: { topic: string; qos: number; properties?: Record<string, unknown> };
-    properties?: { receiveMaximum?: number; maximumPacketSize?: number; authenticationMethod?: string } & Record<
-        string,
-        unknown
-    >;
-};
-
 /**
- * Whether a property was sent twice, which only "user property" allows (MQTT-5.0 2.2.2.2).
+ * The topic name to send for a state. An older device can publish a name with characters that are not
+ * allowed there; its value is stored, but the broker must not send such a name itself (MQTT-3.3.2-2).
  *
- * @param properties The properties of a packet
+ * @param topic The topic of the state
+ * @returns The name with "_" instead of these characters, like for the ID of a state
  */
-function hasDuplicateProperty(properties: Record<string, unknown> | undefined): boolean {
-    return !!properties && Object.values(properties).some(value => Array.isArray(value));
-}
-
-/**
- * Looks for what makes a CONNECT invalid although `mqtt-packet` could read it.
- *
- * @param options The CONNECT packet
- * @param protocolVersion 3 = MQTT 3.1, 4 = MQTT 3.1.1, 5 = MQTT 5
- */
-function findConnectError(
-    options: ConnectOptions,
-    protocolVersion: number,
-): { reasonCode: number; reason: string } | null {
-    const { will, properties } = options;
-
-    if (will && will.qos > 2) {
-        return { reasonCode: 0x81, reason: 'will QoS 3' };
-    }
-    if (protocolVersion !== 5) {
-        return null;
-    }
-    if (will && (!will.topic || /[#+]/.test(will.topic))) {
-        return { reasonCode: 0x90, reason: `the invalid will topic "${will.topic}"` };
-    }
-    if (properties?.receiveMaximum === 0) {
-        return { reasonCode: 0x82, reason: 'receive maximum 0' };
-    }
-    if (properties?.maximumPacketSize === 0) {
-        return { reasonCode: 0x82, reason: 'maximum packet size 0' };
-    }
-    if (properties?.authenticationData && !properties.authenticationMethod) {
-        return { reasonCode: 0x82, reason: 'authentication data, but without method' };
-    }
-    if (hasDuplicateProperty(properties) || hasDuplicateProperty(will?.properties)) {
-        return { reasonCode: 0x82, reason: 'the same property twice' };
-    }
-    return null;
+function sendableTopic(topic: MqttTopic): MqttTopic {
+    // eslint-disable-next-line no-control-regex
+    return topic.replace(/[+#\u0000]/g, '_');
 }
 
 /** A timer of Node.js cannot run longer (2^31 - 1 ms, 24.8 days) */
@@ -563,6 +522,10 @@ export default class MQTTServer {
      * @param binary Whether the payload is binary
      */
     onMessage(topic: MqttTopic, message: any, retain: boolean, binary?: boolean): void {
+        if (hasWildcard(topic)) {
+            this.adapter.log.warn(`Cannot send a message to "${topic}": "+" and "#" are not allowed in a topic`);
+            return;
+        }
         if (this.server) {
             setImmediate(() => {
                 const ids = this.messageIds(topic);
@@ -1406,10 +1369,7 @@ export default class MQTTServer {
 
         const properties: Record<string, any> = {};
 
-        // the wildcard filters are stored twice (with and without namespace), so an identifier can repeat
-        const identifiers = [
-            ...new Set(subscriptions.map(s => s.subscriptionIdentifier).filter((i): i is number => !!i)),
-        ];
+        const identifiers = subscriptions.map(s => s.subscriptionIdentifier).filter((i): i is number => !!i);
         if (identifiers.length) {
             properties.subscriptionIdentifier = identifiers.length === 1 ? identifiers[0] : identifiers;
         }
@@ -1492,7 +1452,7 @@ export default class MQTTServer {
         const topic = client._topicAliases.get(alias);
         if (!topic) {
             this.adapter.log.warn(`Client [${client.id}] used the unknown topic alias ${alias}`);
-            client.disconnect({ reasonCode: 0x94 }); // topic alias invalid
+            client.disconnect({ reasonCode: 0x82 }); // protocol error (MQTT-5.0 3.3.4)
             client.close();
             return false;
         }
@@ -1621,7 +1581,7 @@ export default class MQTTServer {
             const messageQos = this.deliveryQos(subscriptions, publish?.qos);
             message = this.addMessageAttributes(
                 {
-                    topic: isCommand ? `${topic}/set` : topic,
+                    topic: sendableTopic(isCommand ? `${topic}/set` : topic),
                     payload,
                     qos: messageQos,
                     retain: false,
@@ -1796,6 +1756,7 @@ export default class MQTTServer {
         const message = this.addMessageAttributes(
             {
                 topic,
+                properties: this.outgoingProperties(client, subscriptions),
                 payload: state2string(payload),
                 binary,
                 retain,
@@ -1804,7 +1765,7 @@ export default class MQTTServer {
                 qos,
                 messageId: 0,
             },
-            { qos, retain },
+            { qos, retain: this.effectiveRetain(client, subscriptions, retain, 'live') },
             client,
         );
 
@@ -2065,7 +2026,7 @@ export default class MQTTServer {
                 const wireRetain = this.effectiveRetain(client, subscriptions, retain ?? false, delivery);
                 const message = this.addMessageAttributes(
                     {
-                        topic,
+                        topic: sendableTopic(topic),
                         payload: data as unknown as string,
                         qos: messageQos,
                         retain: wireRetain,
@@ -2589,9 +2550,7 @@ export default class MQTTServer {
         // "$share/<name>/<filter>" makes this one member of a group that shares the messages
         // (MQTT-5.0 4.8.2)
         const { shareName, filter } = parseSharedTopic(topic);
-        const id =
-            this.topic2id[filter]?.id ||
-            convertTopic2id(filter, false, this.config.prefix, this.adapter.namespace, this.config.dotToUnderscore);
+        const id = this.topicId(filter);
 
         if (
             // "#" only at the end, "+" only as a whole level, not empty (MQTT-4.7.1-2, MQTT-4.7.1-3,
@@ -2849,9 +2808,45 @@ export default class MQTTServer {
         }
     }
 
+    /**
+     * The state ID of a topic: the known one, otherwise the converted topic.
+     *
+     * @param topic The topic or a topic filter
+     * @returns The ID, empty if the topic has none ("/")
+     */
+    private topicId(topic: MqttTopic): string {
+        return (
+            this.topic2id[topic]?.id ||
+            convertTopic2id(topic, false, this.config.prefix, this.adapter.namespace, this.config.dotToUnderscore)
+        );
+    }
+
+    private isTooLong(id: string): boolean {
+        return `${this.adapter.namespace}.${id}`.length > this.config.maxTopicLength;
+    }
+
+    /**
+     * Whether a message for this topic is processed at all, see receivedTopic().
+     *
+     * @param topic The topic of the PUBLISH
+     * @returns false if the message is dropped: ignored, too long or without ID
+     */
+    private acceptsTopic(topic: MqttTopic): boolean {
+        const id = this.topicId(this.config.extraSet ? topic.replace(/\/set$/, '') : topic);
+        return (
+            !!id &&
+            !isIgnoredTopic(id, this.ignoredTopicsRegexes) &&
+            (isBinaryTopic(id, this.binaryTopicsRegexes) || !this.isTooLong(id))
+        );
+    }
+
     private async receivedTopic(packet: MqttMessage, client: MqttClientConnection): Promise<void> {
-        let isAck = true;
-        let topic = packet.topic;
+        // "<topic>/set" is a command for the state of "<topic>"
+        const isAck = !(this.config.extraSet && packet.topic.endsWith('/set'));
+        if (!isAck) {
+            packet.topic = packet.topic.slice(0, -'/set'.length);
+        }
+        const topic = packet.topic;
         const message = packet.payload;
         const qos = packet.qos;
         const retain = packet.retain;
@@ -2860,21 +2855,7 @@ export default class MQTTServer {
         if (expiryInterval !== undefined) {
             publish.expiresAt = Date.now() + expiryInterval * 1000;
         }
-        let id;
-
-        if (this.config.extraSet && packet.topic.match(/\/set$/)) {
-            isAck = false;
-            packet.topic = packet.topic.substring(0, packet.topic.length - 4);
-            topic = packet.topic;
-        }
-
-        if (this.topic2id[topic]) {
-            id =
-                this.topic2id[topic].id ||
-                convertTopic2id(topic, false, this.config.prefix, this.adapter.namespace, this.config.dotToUnderscore);
-        } else {
-            id = convertTopic2id(topic, false, this.config.prefix, this.adapter.namespace, this.config.dotToUnderscore);
-        }
+        let id = this.topicId(topic);
 
         if (!id) {
             this.adapter.log.error(`Client [${client.id}] Invalid topic name: ${JSON.stringify(topic)}`);
@@ -2891,8 +2872,8 @@ export default class MQTTServer {
         }
 
         // If state is unknown => create mqtt.X.topic
-        const idLength = `${this.adapter.namespace}.${id}`.length;
-        if (idLength > this.config.maxTopicLength) {
+        if (this.isTooLong(id)) {
+            const idLength = `${this.adapter.namespace}.${id}`.length;
             // once per topic, a device repeats its topics with every value
             const text = `Client [${client.id}] Topic name is too long (${idLength} > ${this.config.maxTopicLength} characters, see "Maximum topic name length" in the instance settings) and is ignored: ${id.substring(0, 100)}...`;
             if (!this.tooLongTopics[topic]) {
@@ -3498,16 +3479,7 @@ export default class MQTTServer {
                             client._will = { ...options.will };
                             client._willDelayInterval =
                                 client.protocolVersion === 5 ? (options.will.properties?.willDelayInterval ?? 0) : 0;
-                            const id =
-                                this.topic2id[client._will.topic]?.id ||
-                                convertTopic2id(
-                                    client._will.topic,
-                                    false,
-                                    this.config.prefix,
-                                    this.adapter.namespace,
-                                    this.config.dotToUnderscore,
-                                );
-                            this.checkObject(id, client._will.topic, options.will.payload)
+                            this.checkObject(this.topicId(client._will.topic), client._will.topic, options.will.payload)
                                 .then(() => {
                                     this.adapter.log.debug(
                                         `Client [${client.id}] with last will ${JSON.stringify(client._will)}`,
@@ -3613,9 +3585,16 @@ export default class MQTTServer {
                         );
                     }
 
+                    // MQTT 5: a message the broker does not take is not confirmed as a success. It is
+                    // dropped in receivedTopic(), which logs the reason. MQTT 3.1.1 has no code for it.
+                    const refused =
+                        client.protocolVersion === 5 && packet.qos && !this.acceptsTopic(packet.topic)
+                            ? { reasonCode: 0x90 } // topic name invalid
+                            : null;
+
                     if (packet.qos === 1) {
                         // send PUBACK to a client
-                        client.puback({ messageId: packet.messageId });
+                        client.puback({ messageId: packet.messageId, ...refused });
                     } else if (packet.qos === 2) {
                         // The queue holds our own messages too. Their identifiers are ours, not the
                         // client's, so only inbound messages waiting for a PUBREL can be duplicates.
@@ -3630,6 +3609,12 @@ export default class MQTTServer {
                                 `Client [${client.id}] Duplicate message with ID ${packet.messageId}, PUBREC sent again`,
                             );
                             client.pubrec({ messageId: packet.messageId });
+                            return;
+                        }
+                        if (refused) {
+                            // the exchange ends here (MQTT-5.0 4.3.3)
+                            client.pubrec({ messageId: packet.messageId, ...refused });
+                            await this.receivedTopic(packet, client);
                             return;
                         }
                         packet.ts = Date.now();
@@ -4208,7 +4193,13 @@ export default class MQTTServer {
         }
         if (this.config.webSocket) {
             this.serverForWs = this.config.ssl ? createHttpsServer(this.config.certificates!) : createHttpServer();
-            this.serverWs = new WsServer({ server: this.serverForWs });
+            this.serverWs = new WsServer({
+                server: this.serverForWs,
+                // the name of the protocol has to be confirmed, not just the first one offered
+                // (MQTT-6.0.0-4). "mqttv3.1" is what clients for MQTT 3.1 offer.
+                handleProtocols: protocols =>
+                    ['mqtt', 'mqttv3.1'].find(name => protocols.has(name)) ?? [...protocols][0],
+            });
 
             try {
                 this.adapter.log.debug(`The MQTT server (Websocket) is starting now...`);
