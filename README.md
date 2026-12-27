@@ -79,7 +79,8 @@ Supported MQTT 5 features:
 - **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active
 - **Subscription option "Retain Handling"** - `1` sends the value the broker already has only for a new subscription, not again when the client subscribes to the same filter once more, `2` tells the broker not to send the value it already has on subscribe, which otherwise happens when "Publish own states on connect" is enabled
 - **Subscription option "Retain As Published"** - the RETAIN flag of a message forwarded to a MQTT 5 subscriber follows the standard: a value the broker delivers because the subscription was just established is retained, everything forwarded afterwards has RETAIN `0` unless the subscription asked to keep the flag it was published with
-- **Session Expiry Interval** - replaces the "clean session" flag: `0` (or no value) ends the session with the connection, a larger value keeps it. The "Force clean session" setting still overrules it.
+- **Clean Start** and **Session Expiry Interval** - replace the "clean session" flag. "Clean Start" begins a new session instead of resuming the old one. The interval says how long the session is kept after the connection ended: `0` (or no value) ends it with the connection, a larger value keeps it for that time, at most 24 hours. The CONNACK names the interval if the broker uses another one than the client asked for, and the client can change it with its DISCONNECT. The "Force clean session" setting still overrules both
+- **DISCONNECT with reason code** - with `0x04` the client asks for its last will although it disconnects itself
 - **Subscription identifiers** - a client learns on every message which of its subscriptions matched
 - **Message Expiry Interval** - a value whose lifetime has passed is no longer handed out on subscribe and is dropped from the queue of an offline client instead of being delivered late. Messages that are still alive carry their remaining lifetime. The ioBroker state itself is never deleted, only the delivery stops
 - **Will Delay Interval** - the last will is only published once the delay has passed and the client did not come back, so a short network hiccup does not announce a device as offline. The delay never outlives the session expiry interval
@@ -257,6 +258,10 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Completed the translations of the settings in Spanish, French, Italian, Dutch, Polish and Portuguese
 - (@Schimi1983) The port in the settings can no longer be higher than 65535
 - (@Schimi1983) `sendTo` with an unknown command, or with `test` without a message, is answered with an error instead of not at all
+- (@Schimi1983) Server mode, MQTT 5: a client that connects with "Clean Start" gets a new session. Before, it still received the messages and subscriptions of its old one
+- (@Schimi1983) Server mode, MQTT 5: a session is kept as long as the client asked for (session expiry interval), at most 24 hours as before. Before, it was always kept for 24 hours
+- (@Schimi1983) Server mode, MQTT 5: the last will is published after a DISCONNECT with reason code 0x04, and a DISCONNECT can change how long the session is kept
+- (@Schimi1983) Server mode, MQTT 5: a message with QoS 1 or 2 that is too large for the client no longer blocks the following messages
 
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)

@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import type { Duplex } from 'node:stream';
-import { parser as createParser, writeToStream, type Packet, type Parser } from 'mqtt-packet';
+import { generate, parser as createParser, writeToStream, type Packet, type Parser } from 'mqtt-packet';
 
 /** MQTT protocol levels: 3 = MQTT 3.1, 4 = MQTT 3.1.1, 5 = MQTT 5.0 */
 export type MqttProtocolVersion = 3 | 4 | 5;
@@ -236,21 +236,22 @@ export default class MqttConnection extends EventEmitter {
      *
      * @param cmd The packet type
      * @param packet The packet to send
+     * @returns false if the packet was dropped, because the peer does not accept one of this size
      */
-    private send(cmd: string, packet: OutgoingPacket): void {
+    private send(cmd: string, packet: OutgoingPacket): boolean {
         if (this.destroyed || this.stream.writable === false) {
-            return;
+            return true;
         }
         packet.cmd = cmd;
 
-        if (this.exceedsMaximumPacketSize(packet)) {
-            // The peer announced a limit and told us to drop anything above it, so this is not an
-            // error but the agreed behaviour (MQTT-5.0 3.1.2.11.4).
-            this.emit('packetTooLarge', packet);
-            return;
-        }
-
         try {
+            if (this.exceedsMaximumPacketSize(packet)) {
+                // The peer announced a limit and told us to drop anything above it, so this is not an
+                // error but the agreed behaviour (MQTT-5.0 3.1.2.11.4).
+                this.emit('packetTooLarge', packet);
+                return false;
+            }
+
             writeToStream(packet as Packet, this.stream, {
                 protocolVersion: this.protocolVersion,
                 // mqtt-packet uses this to drop optional properties that would not fit
@@ -259,31 +260,22 @@ export default class MqttConnection extends EventEmitter {
         } catch (error) {
             this.emit('error', error);
         }
+        return true;
     }
 
     /**
-     * Estimates whether a packet would be larger than what the peer announced it accepts.
-     *
-     * `mqtt-packet` only drops optional properties to stay below the limit and ignores the payload,
-     * so the payload has to be checked here. The estimate is deliberately generous: rejecting a
-     * message that would have fit is worse than sending one slightly over a limit nobody enforces.
+     * Checks whether a PUBLISH is larger than what the peer announced it accepts. `mqtt-packet` only
+     * drops optional properties to stay below the limit and ignores the payload.
      *
      * @param packet The packet that is about to be written
      * @returns Whether it must not be sent
      */
     private exceedsMaximumPacketSize(packet: OutgoingPacket): boolean {
-        if (!this.maximumPacketSize || packet.cmd !== 'publish') {
-            return false;
-        }
-
-        const payload: unknown = packet.payload;
-        const payloadLength =
-            typeof payload === 'string' ? Buffer.byteLength(payload) : Buffer.isBuffer(payload) ? payload.length : 0;
-
-        // fixed header + remaining length + topic length prefix + topic + message id
-        const overhead = 5 + 2 + Buffer.byteLength(`${packet.topic ?? ''}`) + (packet.qos ? 2 : 0);
-
-        return overhead + payloadLength > this.maximumPacketSize;
+        return (
+            !!this.maximumPacketSize &&
+            packet.cmd === 'publish' &&
+            generate(packet as Packet, { protocolVersion: this.protocolVersion }).length > this.maximumPacketSize
+        );
     }
 
     // --- broker → client -------------------------------------------------------------------
@@ -309,8 +301,15 @@ export default class MqttConnection extends EventEmitter {
         }
     }
 
-    publish(packet: OutgoingPacket): void {
-        this.send('publish', packet);
+    /**
+     * Sends a PUBLISH.
+     *
+     * @param packet The message to send
+     * @returns false if the message is above the maximum packet size of the peer. It is dropped then
+     * and will never be acknowledged
+     */
+    publish(packet: OutgoingPacket): boolean {
+        return this.send('publish', packet);
     }
 
     puback(packet: OutgoingPacket): void {

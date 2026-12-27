@@ -1801,6 +1801,242 @@ describe('MQTT server: the smaller MQTT 5 features', function () {
     });
 });
 
+// MQTT 5 splits the old "clean session" flag: Clean Start says whether an earlier session is resumed,
+// the session expiry interval how long it is kept after the connection ended (MQTT-5.0 3.1.2.4,
+// 3.1.2.11.2). A DISCONNECT can change the interval and ask for the last will (MQTT-5.0 3.14).
+describe('MQTT server: MQTT 5 sessions', function () {
+    const mqtt = require('mqtt');
+    let adapter: Adapter;
+    let server: any;
+    this.timeout(15000);
+    let suitePort: number;
+    let publisher: any;
+    const open: any[] = [];
+
+    /** A connected client, the CONNACK it got and the payloads it received */
+    interface Session {
+        client: any;
+        connack: any;
+        seen: string[];
+    }
+
+    function wait(ms: number): Promise<void> {
+        return new Promise<void>(resolve => setTimeout(resolve, ms));
+    }
+
+    /**
+     * Connects a MQTT 5 client.
+     *
+     * @param clientId The client id
+     * @param clean The "Clean Start" flag
+     * @param sessionExpiryInterval The session expiry interval, not sent when undefined
+     * @param options Extra connection options
+     * @returns The client with its CONNACK and what it receives
+     */
+    function connect(
+        clientId: string,
+        clean: boolean,
+        sessionExpiryInterval?: number,
+        options?: Record<string, any>,
+    ): Promise<Session> {
+        return new Promise((resolve, reject) => {
+            const client = mqtt.connect(`mqtt://127.0.0.1:${suitePort}`, {
+                protocolVersion: 5,
+                clientId,
+                clean,
+                reconnectPeriod: 0,
+                properties: sessionExpiryInterval === undefined ? {} : { sessionExpiryInterval },
+                ...(options || {}),
+            });
+            open.push(client);
+            const seen: string[] = [];
+            client.on('message', (_topic: string, payload: Buffer) => seen.push(payload.toString()));
+            client.on('connect', (connack: any) => resolve({ client, connack, seen }));
+            client.on('error', reject);
+        });
+    }
+
+    /**
+     * Leaves a session with a subscription and one message that came while the client was offline.
+     *
+     * @param clientId The client id
+     */
+    async function leaveSession(clientId: string): Promise<void> {
+        const { client } = await connect(clientId, true, 60);
+        await client.subscribeAsync(`session/${clientId}`, { qos: 1 });
+        await client.endAsync();
+        await wait(100);
+        await publisher.publishAsync(`session/${clientId}`, 'missed', { qos: 1 });
+        await wait(200);
+    }
+
+    before('MQTT server (MQTT 5 sessions): Start server', async () => {
+        suitePort = ++port;
+        adapter = new Adapter({ port: suitePort, defaultQoS: 0, onchange: true, sendInterval: 0 });
+        server = new Server(adapter, {});
+        await wait(300);
+        publisher = (await connect('sessionPublisher', true)).client;
+    });
+
+    afterEach(() => {
+        server.config.forceCleanSession = undefined;
+    });
+
+    after('MQTT server (MQTT 5 sessions): Stop server', done => {
+        open.forEach(client => client.end(true));
+        server.destroy(done);
+    });
+
+    it('Clean Start 0 resumes the session', async () => {
+        await leaveSession('resume');
+        const { connack, seen } = await connect('resume', false, 60);
+        assert.strictEqual(connack.sessionPresent, true);
+        await wait(400);
+        assert.deepStrictEqual(seen, ['missed']);
+    });
+
+    it('Clean Start 1 discards the old session and starts a new one', async () => {
+        await leaveSession('cleanStart');
+        const { client, connack, seen } = await connect('cleanStart', true, 60);
+        assert.strictEqual(connack.sessionPresent, false);
+        await publisher.publishAsync('session/cleanStart', 'unsubscribed', { qos: 1 });
+        await wait(400);
+        assert.deepStrictEqual(seen, [], 'neither the queue nor the subscriptions of the old session are left');
+
+        await client.endAsync();
+        await wait(100);
+        assert.strictEqual((await connect('cleanStart', false, 60)).connack.sessionPresent, true);
+    });
+
+    it('Clean Start 1 leaves the shared subscriptions of the connection it takes over', async () => {
+        const first = await connect('cleanShared', true, 60);
+        await first.client.subscribeAsync('$share/group/session/shared');
+        const second = await connect('cleanShared', true, 60);
+        await wait(200);
+        await publisher.publishAsync('session/shared', 'x');
+        await wait(300);
+        assert.deepStrictEqual(second.seen, []);
+    });
+
+    it('Clean Start 0 without expiry interval resumes the session, which then ends with the connection', async () => {
+        await leaveSession('lastTime');
+        const { client, connack, seen } = await connect('lastTime', false);
+        assert.strictEqual(connack.sessionPresent, true);
+        await wait(400);
+        assert.deepStrictEqual(seen, ['missed']);
+
+        await client.endAsync();
+        await wait(100);
+        assert.strictEqual((await connect('lastTime', false, 60)).connack.sessionPresent, false);
+    });
+
+    it('the session expires after the interval of the client', async () => {
+        const { client } = await connect('expiring', true, 1);
+        await client.endAsync();
+        await wait(1300);
+        assert.strictEqual((await connect('expiring', false, 1)).connack.sessionPresent, false);
+    });
+
+    it('the interval starts when the connection ends, not before', async () => {
+        const { client } = await connect('longConnected', true, 1);
+        await wait(2500); // longer than the interval and the check for old sessions
+        await client.endAsync();
+        await wait(100);
+        assert.strictEqual((await connect('longConnected', false, 1)).connack.sessionPresent, true);
+    });
+
+    it('the CONNACK names the interval only if the broker keeps the session for another time', async () => {
+        const forever = await connect('intervalForever', true, 0xffffffff);
+        assert.strictEqual(
+            forever.connack.properties.sessionExpiryInterval,
+            24 * 3600,
+            'storeClientsTime is the limit',
+        );
+        const short = await connect('intervalShort', true, 60);
+        assert.strictEqual(short.connack.properties.sessionExpiryInterval, undefined);
+    });
+
+    it('"Force clean session" still overrules the client', async () => {
+        await leaveSession('forced');
+        server.config.forceCleanSession = 'keep';
+        const kept = await connect('forced', true, 0);
+        assert.strictEqual(kept.connack.sessionPresent, true);
+        assert.strictEqual(kept.connack.properties.sessionExpiryInterval, 24 * 3600);
+
+        server.config.forceCleanSession = 'clean';
+        const cleaned = await connect('forced', false, 60);
+        assert.strictEqual(cleaned.connack.sessionPresent, false);
+        assert.strictEqual(cleaned.connack.properties.sessionExpiryInterval, 0);
+    });
+
+    it('a DISCONNECT can end the session', async () => {
+        const { client } = await connect('endSession', true, 60);
+        await client.endAsync(false, { properties: { sessionExpiryInterval: 0 } });
+        await wait(100);
+        assert.strictEqual((await connect('endSession', false, 60)).connack.sessionPresent, false);
+    });
+
+    it('a DISCONNECT that wants to keep a session the CONNECT did not ask for is a protocol error', async () => {
+        const { client } = await connect('lateWish', true);
+        const reasons: number[] = [];
+        client.on('disconnect', (packet: any) => reasons.push(packet.reasonCode));
+        client._sendPacket({ cmd: 'disconnect', reasonCode: 0, properties: { sessionExpiryInterval: 60 } });
+        await wait(300);
+        assert.deepStrictEqual(reasons, [0x82]);
+        assert.strictEqual((await connect('lateWish', false, 60)).connack.sessionPresent, false);
+    });
+
+    it('the will is published after a DISCONNECT with reason 0x04, but not after a normal one', async () => {
+        const watcher = await connect('willWatcher', true);
+        await watcher.client.subscribeAsync('session/will');
+        for (const reasonCode of [0x00, 0x04]) {
+            const { client } = await connect('willSender', true, 0, {
+                will: { topic: 'session/will', payload: `reason ${reasonCode}`, qos: 0, retain: false },
+            });
+            await wait(200);
+            await client.endAsync(false, { reasonCode });
+            await wait(300);
+        }
+        assert.deepStrictEqual(watcher.seen, ['reason 4']);
+    });
+
+    it('a QoS 1 message above the maximum packet size does not wait for an acknowledgement', async () => {
+        const options = { properties: { maximumPacketSize: 200, receiveMaximum: 1, sessionExpiryInterval: 60 } };
+        const online = await connect('tooLarge', true, 60, options);
+        await online.client.subscribeAsync('session/size/#', { qos: 1 });
+        await publisher.publishAsync('session/size/big', 'x'.repeat(4000), { qos: 1 });
+        await wait(200);
+        await publisher.publishAsync('session/size/small', 'small', { qos: 1 });
+        await wait(300);
+        assert.deepStrictEqual(online.seen, ['small'], 'the big message must not occupy the only slot');
+        assert.strictEqual(server.clients.tooLarge._messages.length, 0);
+
+        // the same for a message that waited for the client
+        await online.client.endAsync();
+        await wait(100);
+        await publisher.publishAsync('session/size/big', 'y'.repeat(4000), { qos: 1 });
+        await publisher.publishAsync('session/size/small', 'later', { qos: 1 });
+        const back = await connect('tooLarge', false, 60, options);
+        await wait(400);
+        assert.deepStrictEqual(back.seen, ['later']);
+        assert.strictEqual(server.clients.tooLarge._messages.length, 0);
+    });
+
+    it('the maximum packet size counts the whole packet with its properties', async () => {
+        const { client } = await connect('exactSize', true, 0, { properties: { maximumPacketSize: 200 } });
+        const sizes: number[] = [];
+        // "length" is without the fixed header: packet type and two bytes for the length itself
+        client.on('message', (_topic: string, _payload: Buffer, packet: any) => sizes.push(packet.length + 3));
+        await client.subscribeAsync('session/exact', { qos: 0, properties: { subscriptionIdentifier: 5 } });
+        for (let length = 175; length <= 195; length++) {
+            await publisher.publishAsync('session/exact', 'x'.repeat(length));
+        }
+        await wait(300);
+        assert.strictEqual(Math.max(...sizes), 200);
+        assert.ok(client.connected, 'mqtt.js closes the connection when a packet is too large');
+    });
+});
+
 // MQTT 5 shared subscriptions (MQTT-5.0 4.8.2): every message matching the filter goes to exactly
 // one member of the group, while normal subscriptions and other groups are unaffected.
 describe('MQTT server: shared subscriptions', function () {

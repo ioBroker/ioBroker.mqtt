@@ -97,7 +97,10 @@ interface PersistentSession {
     _subs?: Record<string, MqttSubscription>;
     _messages: MqttMessage[];
     connected?: boolean;
+    /** When the connection of the client ended (ms) */
     lastSeen: number;
+    /** How long the session is kept after that, in seconds, see sessionLifetime() */
+    lifetime: number;
 }
 
 /**
@@ -122,7 +125,6 @@ type MqttClientConnection = MqttConnection & {
     };
     _subsID?: Record<string, MqttSubscription>;
     _subs?: Record<string, MqttSubscription>;
-    cleanSession?: boolean;
     _keepalive: number;
     /** The CONNECT was accepted (CONNACK sent and registered as current connection) */
     _accepted?: boolean;
@@ -154,6 +156,9 @@ const messageboxRegex = new RegExp('\\.messagebox$');
  * an alias above this value, and none at all if we announce 0 (MQTT-5.0 3.1.2.11.3).
  */
 const TOPIC_ALIAS_MAXIMUM = 32;
+
+/** MQTT 5 session expiry interval of a session that never expires (MQTT-5.0 3.1.2.11.2) */
+const SESSION_NEVER_EXPIRES = 0xffffffff;
 
 /**
  * How long a state change is still attributed to the client that published it, so a "No Local"
@@ -1065,9 +1070,22 @@ export default class MQTTServer {
             return;
         }
 
-        client.publish(message);
-        message.sent = true;
-        client._messages.push(message);
+        this.publishTracked(client, message);
+    }
+
+    /**
+     * Sends a QoS 1/2 message and keeps it until the client acknowledges it. A message above the
+     * maximum packet size of the client is not sent and counts as delivered (MQTT-5.0 3.1.2.11.4),
+     * otherwise it would wait for an acknowledgement that never comes.
+     *
+     * @param client The receiving client
+     * @param message The message to send
+     */
+    private publishTracked(client: MqttClientConnection, message: MqttMessage): void {
+        if (client.publish(message)) {
+            message.sent = true;
+            client._messages.push(message);
+        }
     }
 
     /**
@@ -1121,9 +1139,7 @@ export default class MQTTServer {
                 continue;
             }
             message.ts = Date.now();
-            client.publish(message);
-            message.sent = true;
-            client._messages.push(message);
+            this.publishTracked(client, message);
         }
     }
 
@@ -1984,8 +2000,13 @@ export default class MQTTServer {
                     // DUP only for a real redelivery; a message queued while the client was offline
                     // goes out for the first time (MQTT-3.3.1-1)
                     messages[i].dup = !!messages[i].sent && messages[i].qos > 0;
-                    client.publish(messages[i]);
-                    messages[i].sent = true;
+                    if (client.publish(messages[i])) {
+                        messages[i].sent = true;
+                    } else {
+                        // above the maximum packet size of the client, see publishTracked()
+                        messages.splice(i, 1);
+                        next = i;
+                    }
                 }
             } catch (e) {
                 this.adapter.log.warn(`Client [${client.id}] Cannot resend message: ${e as Error}`);
@@ -2899,6 +2920,38 @@ export default class MQTTServer {
         trackLogin(this.rejectedLogins, client._assignedClientId ? ip : client.id, ip, accepted);
     }
 
+    /**
+     * How long the session of a client is kept after its connection ended, in seconds. 0 ends it with
+     * the connection. `storeClientsTime` is the limit for every client, `forceCleanSession` overrules
+     * what the client asked for.
+     *
+     * @param requested What the client asked for: its MQTT 5 session expiry interval; for "clean
+     * session" 0, without it SESSION_NEVER_EXPIRES
+     * @returns The time in seconds
+     */
+    private sessionLifetime(requested: number): number {
+        if (this.config.forceCleanSession === 'clean') {
+            return 0;
+        }
+        const minutes = this.config.storeClientsTime;
+        const limit = minutes === -1 ? SESSION_NEVER_EXPIRES : Math.max(minutes, 0) * 60;
+        return this.config.forceCleanSession === 'keep' ? limit : Math.min(requested, limit);
+    }
+
+    /**
+     * Whether the client of a session is gone for longer than the session is kept.
+     *
+     * @param session The stored session
+     * @returns Whether the session ended
+     */
+    private isSessionExpired(session: PersistentSession): boolean {
+        return (
+            !session.connected &&
+            session.lifetime !== SESSION_NEVER_EXPIRES &&
+            Date.now() - session.lastSeen > session.lifetime * 1000
+        );
+    }
+
     private clientClose(client: MqttClientConnection, reason?: string): void {
         if (!client) {
             return;
@@ -2908,8 +2961,13 @@ export default class MQTTServer {
         // the session or the shared subscriptions, they belong to the new connection now.
         const isCurrent = !!this.clients[client.id] && client.__secret === this.clients[client.id].__secret;
 
-        if (isCurrent && this.persistentSessions[client.id]) {
-            this.persistentSessions[client.id].connected = false;
+        const session = this.persistentSessions[client.id];
+        if (isCurrent && session) {
+            session.connected = false;
+            session.lastSeen = Date.now();
+            if (!session.lifetime) {
+                delete this.persistentSessions[client.id];
+            }
         }
 
         // A shared subscription only makes sense while the client is there; on reconnect it
@@ -3066,29 +3124,22 @@ export default class MQTTServer {
                     // existing session is resumed, while the session expiry interval decides whether
                     // it survives the connection at all (MQTT-5.0 3.1.2.11.2). An interval of 0 —
                     // and the absence of the property — means the session ends with the connection.
+                    // Before MQTT 5, "clean session" stands for both.
+                    const clean = !!(options.cleanSession ?? options.clean);
                     client._sessionExpiryInterval =
                         client.protocolVersion === 5 ? (options.properties?.sessionExpiryInterval ?? 0) : undefined;
+                    const lifetime = this.sessionLifetime(
+                        client._sessionExpiryInterval ?? (clean ? 0 : SESSION_NEVER_EXPIRES),
+                    );
+                    const resume =
+                        this.config.forceCleanSession === 'keep' ||
+                        (this.config.forceCleanSession !== 'clean' && !clean);
 
                     // How many unacknowledged QoS 1/2 messages this client accepts at once. The
                     // default of 65535 means "no practical limit" (MQTT-5.0 3.1.2.11.3).
                     client._receiveMaximum =
                         client.protocolVersion === 5 ? (options.properties?.receiveMaximum ?? 65535) : undefined;
                     client._pendingMessages = [];
-
-                    if (this.config.forceCleanSession === 'clean') {
-                        client.cleanSession = true;
-                    } else if (this.config.forceCleanSession === 'keep') {
-                        client.cleanSession = false;
-                    } else if (client._sessionExpiryInterval !== undefined) {
-                        client.cleanSession = client._sessionExpiryInterval === 0;
-                    } else {
-                        // The old logic always resulted in 'undefined' when cleanSession was not active,
-                        // because options.cleanSession was undefined. This led to client.cleanSession being set to undefined.
-                        // client.cleanSession = options.cleanSession === undefined ? options.cleanSession : options.clean;
-
-                        // The improved logic below should be better:
-                        client.cleanSession = options.cleanSession !== undefined ? options.cleanSession : options.clean;
-                    }
 
                     client._keepalive = options.keepalive;
 
@@ -3126,25 +3177,21 @@ export default class MQTTServer {
                             this.adapter.log.info(`Client [${client.id}] connected with secret ${client.__secret}`);
                         }
 
-                        let sessionPresent = false;
-
-                        if (!client.cleanSession && this.config.storeClientsTime !== 0) {
-                            if (this.persistentSessions[client.id]) {
-                                sessionPresent = true;
-                                this.persistentSessions[client.id].lastSeen = Date.now();
-                            } else {
-                                this.persistentSessions[client.id] = {
-                                    id: client.id,
-                                    _subsID: {},
-                                    _subs: {},
-                                    _messages: [],
-                                    lastSeen: Date.now(),
-                                };
-                            }
-                            client._messages = this.persistentSessions[client.id]._messages || [];
-                            this.persistentSessions[client.id].connected = true;
-                        } else if (client.cleanSession && this.persistentSessions[client.id]) {
+                        // A session with lifetime 0 ended with the connection that was just taken over
+                        let session: PersistentSession | undefined = this.persistentSessions[client.id];
+                        const sessionPresent = resume && !!session?.lifetime && !this.isSessionExpired(session);
+                        if (!sessionPresent) {
                             delete this.persistentSessions[client.id];
+                            this.leaveSharedGroups(client.id);
+                            session = lifetime
+                                ? { id: client.id, _subsID: {}, _subs: {}, _messages: [], lastSeen: 0, lifetime }
+                                : undefined;
+                        }
+                        if (session) {
+                            session.connected = true;
+                            session.lifetime = lifetime;
+                            this.persistentSessions[client.id] = session;
+                            client._messages = session._messages;
                         }
                         client._messages ||= [];
 
@@ -3157,6 +3204,10 @@ export default class MQTTServer {
                             // example must not be sent at all when it is 2 (MQTT-5.0 3.2.2.3.4).
                             properties: {
                                 topicAliasMaximum: TOPIC_ALIAS_MAXIMUM,
+                                // only if it is not what the client asked for (MQTT-5.0 3.2.2.3.2)
+                                ...(lifetime !== client._sessionExpiryInterval
+                                    ? { sessionExpiryInterval: lifetime }
+                                    : {}),
                                 ...(client._assignedClientId ? { assignedClientIdentifier: client.id } : {}),
                                 // The client verifies the server with this, so it knows it did not
                                 // hand its proof to an impostor (MQTT-5.0 4.12).
@@ -3339,10 +3390,6 @@ export default class MQTTServer {
                         );
                     }
 
-                    if (this.persistentSessions[client.id]) {
-                        this.persistentSessions[client.id].lastSeen = Date.now();
-                    }
-
                     if (packet.qos === 1) {
                         // send PUBACK to a client
                         client.puback({ messageId: packet.messageId });
@@ -3398,10 +3445,6 @@ export default class MQTTServer {
                         );
                     }
 
-                    if (this.persistentSessions[client.id]) {
-                        this.persistentSessions[client.id].lastSeen = Date.now();
-                    }
-
                     // remove this message from queue
                     const frame = client._messages?.find(e => e.cmd === 'publish' && e.messageId === packet.messageId);
                     if (frame && (packet.reasonCode ?? 0) >= 0x80) {
@@ -3448,10 +3491,6 @@ export default class MQTTServer {
                     this.adapter.log.debug(`Client [${client.id}] received pubcomp package ${JSON.stringify(packet)}`);
                 }
 
-                if (this.persistentSessions[client.id]) {
-                    this.persistentSessions[client.id].lastSeen = Date.now();
-                }
-
                 let pos = -1;
                 // remove this message from queue
                 if (client._messages) {
@@ -3476,10 +3515,6 @@ export default class MQTTServer {
 
                 if (this.config.debug) {
                     this.adapter.log.debug(`Client [${client.id}] received pubrel package ${JSON.stringify(packet)}`);
-                }
-
-                if (this.persistentSessions[client.id]) {
-                    this.persistentSessions[client.id].lastSeen = Date.now();
                 }
 
                 // remove this message from queue
@@ -3519,10 +3554,6 @@ export default class MQTTServer {
                     this.adapter.log.debug(`Client [${client.id}] received puback package ${JSON.stringify(packet)}`);
                 }
 
-                if (this.persistentSessions[client.id]) {
-                    this.persistentSessions[client.id].lastSeen = Date.now();
-                }
-
                 // remove this message from queue
                 let pos = -1;
                 // remove this message from queue
@@ -3557,10 +3588,6 @@ export default class MQTTServer {
                         this.adapter.log.debug(
                             `Client [${client.id}] received subscribe package ${JSON.stringify(packet)}`,
                         );
-                    }
-
-                    if (this.persistentSessions[client.id]) {
-                        this.persistentSessions[client.id].lastSeen = Date.now();
                     }
 
                     const granted: number[] = [];
@@ -3795,10 +3822,6 @@ export default class MQTTServer {
                     );
                 }
 
-                if (this.persistentSessions[client.id]) {
-                    this.persistentSessions[client.id].lastSeen = Date.now();
-                }
-
                 for (let i = 0; i < packet.unsubscriptions.length; i++) {
                     // "$share/<name>/<filter>" only leaves that group; everything below works on
                     // the plain filter again
@@ -3930,10 +3953,6 @@ export default class MQTTServer {
                     return;
                 }
 
-                if (this.persistentSessions[client.id]) {
-                    this.persistentSessions[client.id].lastSeen = Date.now();
-                }
-
                 this.adapter.log.debug(`Client [${client.id}] pingreq`);
                 client.pingresp();
             });
@@ -3943,7 +3962,43 @@ export default class MQTTServer {
                 this.clientClose(client, hadError ? 'closed because of error' : 'closed'),
             );
             client.on('error', (e: Error) => this.clientClose(client, e.toString()));
-            client.on('disconnect', () => this.clientClose(client, 'disconnected'));
+            client.on(
+                'disconnect',
+                (packet: { reasonCode?: number; properties?: { sessionExpiryInterval?: number } }): void => {
+                    // A MQTT 5 client can change how long its session is kept, but not ask for a session
+                    // now that its CONNECT did not want: that is no valid DISCONNECT (MQTT-5.0 3.14.2.2.2)
+                    const interval = packet.properties?.sessionExpiryInterval;
+                    if (interval && !client._sessionExpiryInterval) {
+                        this.adapter.log.warn(
+                            `Client [${client.id}] asked with DISCONNECT to keep a session that ends with the connection`,
+                        );
+                        client.disconnect({ reasonCode: 0x82 }); // protocol error
+                        client.close();
+                        return;
+                    }
+                    if (interval !== undefined) {
+                        client._sessionExpiryInterval = interval;
+                        const session = this.persistentSessions[client.id];
+                        // not the session of another connection with the same ID
+                        if (session && this.clients[client.id] === client) {
+                            session.lifetime = this.sessionLifetime(interval);
+                        }
+                    }
+                    // Only a normal disconnection drops the will (MQTT-3.1.2-10); with 0x04 the client
+                    // asks for it, every other reason code is an error
+                    this.clientClose(
+                        client,
+                        packet.reasonCode
+                            ? `disconnected with reason 0x${packet.reasonCode.toString(16).padStart(2, '0')}`
+                            : 'disconnected',
+                    );
+                },
+            );
+            client.on('packetTooLarge', (packet: { topic: string }) =>
+                this.adapter.log.debug(
+                    `Client [${client.id}] Message for "${packet.topic}" not sent, it is larger than the maximum packet size of the client (${client.maximumPacketSize} bytes)`,
+                ),
+            );
 
             // the keep alive is checked in checkIdle(); here only the bookkeeping of the open connections
             client.on('close', () => this.connections.delete(client));
@@ -4039,15 +4094,10 @@ export default class MQTTServer {
         }
 
         // delete old sessions
-        if (this.config.storeClientsTime !== -1) {
-            Object.keys(this.persistentSessions).forEach(id => {
-                if (
-                    !this.persistentSessions[id] ||
-                    now - this.persistentSessions[id].lastSeen > this.config.storeClientsTime * 60000
-                ) {
-                    delete this.persistentSessions[id];
-                }
-            });
+        for (const id of Object.keys(this.persistentSessions)) {
+            if (this.isSessionExpired(this.persistentSessions[id])) {
+                delete this.persistentSessions[id];
+            }
         }
     }
 
