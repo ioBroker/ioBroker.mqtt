@@ -264,6 +264,9 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Server mode, MQTT 5: a message with QoS 1 or 2 that is too large for the client no longer blocks the following messages
 - (@Schimi1983) Server mode: a client with a stored session gets every message it missed after the reconnect. Before, about half of them could stay behind when the client acknowledged quickly, new messages could overtake the old ones, and the first message of a new topic was not stored
 - (@Schimi1983) Server mode, MQTT 5: the message expiry interval, the "Receive Maximum" and the subscription identifiers also apply to the messages of a stored session, and an expired value is no longer sent to later subscribers
+- (@Schimi1983) Server mode, MQTT 5: a faulty CONNECT is rejected with the reason, and a malformed or too large packet ends the connection with a DISCONNECT that names the reason
+- (@Schimi1983) Server mode: the last will was sent as "[object Object]" when the connection broke right after the login, and a will delay above 24.8 days was never sent
+- (@Schimi1983) Server mode: a connection that was taken over by a new one could stay open when the device was no longer reachable
 
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)

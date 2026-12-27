@@ -96,8 +96,14 @@ export default class MqttConnection extends EventEmitter {
     /** This side sent the CONNECT, i.e. it is the client (test broker emulator, connection tests). */
     private actsAsClient = false;
 
-    /** The peer broke the CONNECT order; everything it still sends is ignored. */
+    /** The CONNACK with success was sent; a DISCONNECT is only allowed after it (MQTT-3.14.0-1) */
+    private accepted = false;
+
+    /** The peer broke the protocol; everything it still sends is ignored. */
     private violated = false;
+
+    /** When close() was called (ms). The stream ends once the last packet is sent. */
+    public closingSince: number | undefined;
 
     constructor(stream: Duplex) {
         // An async packet handler that fails rejects its promise. Captured, the rejection becomes an
@@ -141,6 +147,11 @@ export default class MqttConnection extends EventEmitter {
             // so the MQTT 3.1.1 form of the CONNACK is used, as MQTT 5 allows too (MQTT-5.0 3.1.2.2).
             if (!this.actsAsClient && !this.connectReceived && /Invalid protocol version/i.test(error.message)) {
                 this.connack({ returnCode: 1 });
+                this.close();
+            } else if (this.accepted && !this.destroyed) {
+                // a MQTT 5 client is told that its packet was malformed (MQTT-5.0 4.13.1)
+                this.violated = true;
+                this.disconnect({ reasonCode: 0x81 });
                 this.close();
             }
             this.emit('error', error);
@@ -251,9 +262,16 @@ export default class MqttConnection extends EventEmitter {
 
         try {
             if (this.exceedsMaximumPacketSize(packet)) {
-                // The peer announced a limit and told us to drop anything above it, so this is not an
-                // error but the agreed behaviour (MQTT-5.0 3.1.2.11.4).
+                // The peer announced a limit and told us to drop messages above it, so this is not an
+                // error but the agreed behaviour (MQTT-5.0 3.1.2.11.4). Any other packet cannot be
+                // left out, so the connection ends.
                 this.emit('packetTooLarge', packet);
+                if (cmd !== 'publish') {
+                    if (cmd !== 'disconnect') {
+                        this.disconnect({ reasonCode: 0x95 }); // packet too large
+                    }
+                    this.close();
+                }
                 return false;
             }
 
@@ -269,8 +287,8 @@ export default class MqttConnection extends EventEmitter {
     }
 
     /**
-     * Checks whether a PUBLISH is larger than what the peer announced it accepts. `mqtt-packet` only
-     * drops optional properties to stay below the limit and ignores the payload.
+     * Checks whether a packet is larger than what the peer announced it accepts. `mqtt-packet` only
+     * drops optional properties to stay below the limit and ignores the rest.
      *
      * @param packet The packet that is about to be written
      * @returns Whether it must not be sent
@@ -278,7 +296,6 @@ export default class MqttConnection extends EventEmitter {
     private exceedsMaximumPacketSize(packet: OutgoingPacket): boolean {
         return (
             !!this.maximumPacketSize &&
-            packet.cmd === 'publish' &&
             generate(packet as Packet, { protocolVersion: this.protocolVersion }).length > this.maximumPacketSize
         );
     }
@@ -293,17 +310,19 @@ export default class MqttConnection extends EventEmitter {
      */
     connack(packet: ConnackPacket): void {
         const code = packet.reasonCode ?? packet.returnCode ?? 0;
+        let sent: boolean;
 
         if (this.protocolVersion === 5) {
             const { returnCode, ...rest } = packet;
-            this.send('connack', {
+            sent = this.send('connack', {
                 ...rest,
                 reasonCode: packet.reasonCode ?? CONNACK_RETURN_CODE_TO_REASON_CODE[code] ?? 0x80,
             });
         } else {
             const { reasonCode, properties, ...rest } = packet;
-            this.send('connack', { ...rest, returnCode: code });
+            sent = this.send('connack', { ...rest, returnCode: code });
         }
+        this.accepted = sent && !code;
     }
 
     /**
@@ -361,13 +380,13 @@ export default class MqttConnection extends EventEmitter {
     }
 
     /**
-     * Sends a DISCONNECT. Only MQTT 5 allows a broker to send one; for older peers the caller
-     * has to fall back to simply closing the socket.
+     * Sends a DISCONNECT. Only MQTT 5 allows a broker to send one, and only after the CONNACK; in
+     * the other cases the caller has to fall back to simply closing the socket.
      *
      * @param packet The reason the connection is closed
      */
     disconnect(packet: DisconnectPacket = {}): void {
-        if (this.protocolVersion !== 5) {
+        if (this.protocolVersion !== 5 || !(this.accepted || this.actsAsClient)) {
             return;
         }
         this.send('disconnect', { reasonCode: packet.reasonCode ?? 0x00, ...packet });
@@ -417,6 +436,7 @@ export default class MqttConnection extends EventEmitter {
             return;
         }
         this.destroyed = true;
+        this.closingSince = Date.now();
 
         if (typeof this.stream.end === 'function') {
             this.stream.end(() => this.stream.destroy?.());

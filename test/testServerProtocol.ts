@@ -194,3 +194,177 @@ describe('MQTT server: messages of a resumed session', function () {
         }
     });
 });
+
+describe('MQTT server protocol: will, login and end of a connection', function () {
+    this.timeout(10000);
+    let broker: Broker;
+    let watcher: RawClient;
+
+    const will = (topic: string, options?: Record<string, any>): Record<string, any> => ({
+        topic,
+        payload: 'offline',
+        qos: 0,
+        retain: false,
+        ...options,
+    });
+
+    before(async () => {
+        broker = await startBroker(++port);
+        watcher = await broker.connect({ clientId: 'endWatcher', protocolVersion: 5 });
+        await watcher.subscribe('end/#');
+    });
+
+    after(() => broker.stop());
+
+    it('MQTT 5: the will is not delayed longer than the broker keeps the session', async () => {
+        const { config } = broker.server;
+        const { storeClientsTime } = config;
+        config.storeClientsTime = 0;
+        const client = await broker.connect({
+            clientId: 'endDelay',
+            protocolVersion: 5,
+            properties: { sessionExpiryInterval: 60 },
+            will: will('end/delay', { properties: { willDelayInterval: 60 } }),
+        });
+        config.storeClientsTime = storeClientsTime;
+        client.close();
+        await wait(200);
+        assert.deepStrictEqual(watcher.messages(), ['end/delay=offline']);
+    });
+
+    it('MQTT 5: a very long will delay does not disturb the end of the connection', async () => {
+        const maximum = 0xffffffff;
+        const client = await broker.connect({
+            clientId: 'endLongDelay',
+            protocolVersion: 5,
+            properties: { sessionExpiryInterval: maximum },
+            will: will('end/longDelay', { properties: { willDelayInterval: maximum } }),
+        });
+        client.close();
+        await wait(200);
+        assert.ok(broker.server.delayedWills.endLongDelay, 'the will waits');
+        assert.ok(!watcher.messages().includes('end/longDelay=offline'));
+        assert.strictEqual(broker.server.clients.endLongDelay, undefined);
+    });
+
+    it('the will is complete when the connection breaks right after the CONNECT', async () => {
+        const { checkObject } = broker.server;
+        broker.server.checkObject = async (...args: any[]) => {
+            await wait(100);
+            return checkObject.apply(broker.server, args);
+        };
+        const client = await broker.connect({ clientId: 'endEarly', will: will('end/early') });
+        client.close();
+        await wait(300);
+        broker.server.checkObject = checkObject;
+        assert.ok(watcher.messages().includes('end/early=offline'), watcher.messages().join());
+    });
+
+    for (const [name, options] of [
+        ['receive maximum 0', { properties: { receiveMaximum: 0 } }],
+        ['maximum packet size 0', { properties: { maximumPacketSize: 0 } }],
+        ['authentication data without method', { properties: { authenticationData: Buffer.from('x') } }],
+        ['a will topic with a wildcard', { will: will('end/#') }],
+    ] as [string, Partial<RawClientOptions>][]) {
+        it(`MQTT 5: a CONNECT with ${name} is rejected`, async () => {
+            const client = await broker.connect({ clientId: 'endInvalid', protocolVersion: 5, ...options });
+            await wait(100);
+            assert.deepStrictEqual(
+                client.received.map(packet => [packet.cmd, packet.reasonCode]),
+                [['connack', options.will ? 0x90 : 0x82]],
+            );
+            assert.strictEqual(client.isClosed(), true);
+        });
+    }
+
+    it('nothing of a client is processed after its CONNECT was rejected', async () => {
+        const client = await broker.connect({
+            clientId: 'endRejected',
+            protocolVersion: 5,
+            properties: { receiveMaximum: 0 },
+            afterConnect: connection =>
+                connection.publish({ topic: 'end/rejected', payload: 'v', qos: 0, retain: false }),
+        });
+        await wait(100);
+        assert.strictEqual(client.of('connack')[0].reasonCode, 0x82);
+        assert.ok(!watcher.messages().includes('end/rejected=v'));
+    });
+
+    it('a client may publish without waiting for the CONNACK', async () => {
+        await broker.connect({
+            clientId: 'endFast',
+            afterConnect: connection => connection.publish({ topic: 'end/fast', payload: 'v', qos: 0, retain: false }),
+        });
+        await wait(100);
+        assert.ok(watcher.messages().includes('end/fast=v'));
+    });
+
+    it('MQTT 5: a wrong AUTH of a connected client ends with a DISCONNECT, not with a second CONNACK', async () => {
+        const client = await broker.connect({ clientId: 'endAuth', protocolVersion: 5 });
+        client.connection.auth({ reasonCode: 0x19, properties: { authenticationMethod: 'PLAIN' } });
+        await wait(100);
+        assert.deepStrictEqual(
+            client.received.map(packet => packet.cmd),
+            ['connack', 'disconnect'],
+        );
+        assert.strictEqual(client.isClosed(), true);
+    });
+
+    it('MQTT 5: no packet above the maximum packet size, whatever type it has', async () => {
+        const small = await broker.connect({
+            clientId: 'endSmall',
+            protocolVersion: 5,
+            properties: { maximumPacketSize: 4 },
+        });
+        await wait(100);
+        assert.deepStrictEqual(small.received, [], 'not even the CONNACK fits');
+        assert.strictEqual(small.isClosed(), true);
+        assert.strictEqual(broker.server.clients.endSmall, undefined);
+
+        const client = await broker.connect({
+            clientId: 'endSuback',
+            protocolVersion: 5,
+            properties: { maximumPacketSize: 20 },
+        });
+        client.connection.subscribe({
+            messageId: 1,
+            subscriptions: Array.from({ length: 20 }, (_, i) => ({ topic: `s/${i}`, qos: 0 })),
+        });
+        await wait(100);
+        assert.deepStrictEqual(
+            client.received.map(packet => packet.cmd),
+            ['connack', 'disconnect'],
+        );
+        assert.strictEqual(client.of('disconnect')[0].reasonCode, 0x95);
+        assert.strictEqual(client.isClosed(), true);
+    });
+
+    for (const version of [4, 5] as const) {
+        it(`MQTT ${version === 5 ? '5' : '3.1.1'}: a malformed packet ends the connection`, async () => {
+            const client = await broker.connect({ clientId: `endMalformed${version}`, protocolVersion: version });
+            client.connection.stream.write(Buffer.from([0xf7, 0x00, 0x10, 0x00]));
+            await wait(100);
+            assert.deepStrictEqual(
+                client.of('disconnect').map(packet => packet.reasonCode),
+                version === 5 ? [0x81] : [],
+            );
+            assert.strictEqual(client.isClosed(), true);
+        });
+    }
+
+    it('a connection that was taken over is cut off when its last packet cannot be sent', async () => {
+        const client = await broker.connect({ clientId: 'endStuck' });
+        await client.subscribe('stuck');
+        client.connection.stream.pause();
+        const connection = broker.server.clients.endStuck;
+        for (let i = 0; i < 100; i++) {
+            connection.publish({ topic: 'stuck', payload: 'x'.repeat(200000), qos: 0, retain: false });
+        }
+        await broker.connect({ clientId: 'endStuck' });
+        await wait(100);
+        assert.strictEqual(connection.stream.destroyed, false, 'the last packet still waits');
+        connection.closingSince -= 6000;
+        broker.server.checkIdle();
+        assert.strictEqual(connection.stream.destroyed, true);
+    });
+});

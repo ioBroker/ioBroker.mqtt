@@ -15,6 +15,8 @@ export interface RawClientOptions {
     will?: Record<string, any>;
     /** false: nothing is acknowledged, the test decides what goes back */
     ack?: boolean;
+    /** Called right after the CONNECT was written, to send more in the same moment */
+    afterConnect?: (connection: any) => void;
 }
 
 /** A client on the wire level: it records every packet and sends only what the test asks for */
@@ -104,7 +106,7 @@ export function connectRaw(port: number, options: RawClientOptions): Promise<Raw
             closed = true;
             resolve(client);
         });
-        stream.on('connect', () =>
+        stream.on('connect', () => {
             connection.connect({
                 protocolId: 'MQTT',
                 protocolVersion: options.protocolVersion ?? 4,
@@ -113,8 +115,9 @@ export function connectRaw(port: number, options: RawClientOptions): Promise<Raw
                 keepalive: options.keepalive ?? 60,
                 properties: options.properties,
                 will: options.will,
-            }),
-        );
+            });
+            options.afterConnect?.(connection);
+        });
     });
 }
 

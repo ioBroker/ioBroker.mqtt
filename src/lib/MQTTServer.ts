@@ -173,6 +173,66 @@ const SESSION_NEVER_EXPIRES = 0xffffffff;
  */
 const NO_LOCAL_WINDOW = 2000;
 
+/** What a CONNECT carries, as far as it can break the protocol */
+type ConnectOptions = {
+    will?: { topic: string; qos: number; properties?: Record<string, unknown> };
+    properties?: { receiveMaximum?: number; maximumPacketSize?: number; authenticationMethod?: string } & Record<
+        string,
+        unknown
+    >;
+};
+
+/**
+ * Whether a property was sent twice, which only "user property" allows (MQTT-5.0 2.2.2.2).
+ *
+ * @param properties The properties of a packet
+ */
+function hasDuplicateProperty(properties: Record<string, unknown> | undefined): boolean {
+    return !!properties && Object.values(properties).some(value => Array.isArray(value));
+}
+
+/**
+ * Looks for what makes a CONNECT invalid although `mqtt-packet` could read it.
+ *
+ * @param options The CONNECT packet
+ * @param protocolVersion 3 = MQTT 3.1, 4 = MQTT 3.1.1, 5 = MQTT 5
+ */
+function findConnectError(
+    options: ConnectOptions,
+    protocolVersion: number,
+): { reasonCode: number; reason: string } | null {
+    const { will, properties } = options;
+
+    if (will && will.qos > 2) {
+        return { reasonCode: 0x81, reason: 'will QoS 3' };
+    }
+    if (protocolVersion !== 5) {
+        return null;
+    }
+    if (will && (!will.topic || /[#+]/.test(will.topic))) {
+        return { reasonCode: 0x90, reason: `the invalid will topic "${will.topic}"` };
+    }
+    if (properties?.receiveMaximum === 0) {
+        return { reasonCode: 0x82, reason: 'receive maximum 0' };
+    }
+    if (properties?.maximumPacketSize === 0) {
+        return { reasonCode: 0x82, reason: 'maximum packet size 0' };
+    }
+    if (properties?.authenticationData && !properties.authenticationMethod) {
+        return { reasonCode: 0x82, reason: 'authentication data, but without method' };
+    }
+    if (hasDuplicateProperty(properties) || hasDuplicateProperty(will?.properties)) {
+        return { reasonCode: 0x82, reason: 'the same property twice' };
+    }
+    return null;
+}
+
+/** A timer of Node.js cannot run longer (2^31 - 1 ms, 24.8 days) */
+const MAX_TIMEOUT_SECONDS = 2147483;
+
+/** How long a connection may take to send its last packet (ms) before it is cut off */
+const CLOSE_TIMEOUT = 5000;
+
 /** File in the file storage of the instance that keeps which topics are retained (#314) */
 const RETAINED_FILE = 'retained.json';
 /** Changes of the retained topics are written at most this often (ms) */
@@ -2741,7 +2801,8 @@ export default class MQTTServer {
      * MQTT 5 lets a client ask for a delay, so a short network hiccup does not announce it as
      * offline: the will is only published once the delay passed and the client did not come back
      * (MQTT-5.0 3.1.3.2.2). The delay is capped by the session expiry interval, because the will
-     * must not outlive the session. MQTT 3.1.1 has no delay and is published right away.
+     * must not outlive the session, which may be shorter here than the client asked for. MQTT 3.1.1
+     * has no delay and is published right away.
      *
      * @param client The client that just disconnected
      */
@@ -2752,10 +2813,9 @@ export default class MQTTServer {
             void this.receivedTopic(will, client).catch(() => null);
         };
 
-        let delay = client._willDelayInterval ?? 0;
-        if (client._sessionExpiryInterval !== undefined) {
-            delay = Math.min(delay, client._sessionExpiryInterval);
-        }
+        // a session that ended with the connection is already gone here
+        const lifetime = this.persistentSessions[client.id]?.lifetime ?? 0;
+        const delay = Math.min(client._willDelayInterval ?? 0, lifetime, MAX_TIMEOUT_SECONDS);
 
         if (!delay) {
             send();
@@ -2828,7 +2888,7 @@ export default class MQTTServer {
     ): Promise<void> {
         const exchange = client._scram;
         if (!exchange || !clientFinal?.length) {
-            this.rejectAuthentication(client, reAuthentication);
+            this.rejectAuthentication(client);
             return;
         }
 
@@ -2840,7 +2900,7 @@ export default class MQTTServer {
             this.adapter.log.warn(
                 `Client [${client.id}] failed the SCRAM authentication (${(e as ScramError).message})`,
             );
-            this.rejectAuthentication(client, reAuthentication);
+            this.rejectAuthentication(client);
             return;
         } finally {
             client._scram = undefined;
@@ -2868,16 +2928,15 @@ export default class MQTTServer {
      * Rejects an authentication attempt and closes the connection.
      *
      * @param client The client to reject
-     * @param reAuthentication Whether an established connection is being torn down
      */
-    private rejectAuthentication(client: MqttClientConnection, reAuthentication = false): void {
+    private rejectAuthentication(client: MqttClientConnection): void {
         client.authenticated = false;
         this.rememberLogin(client, false);
         client._scram = undefined;
         client._completeConnect = undefined;
 
-        if (reAuthentication) {
-            // an established connection is ended with a DISCONNECT, not with a CONNACK
+        if (client._accepted) {
+            // an established connection is ended with a DISCONNECT, a second CONNACK is not allowed
             client.disconnect({ reasonCode: 0x87 }); // not authorized
         } else {
             client.connack({ reasonCode: 0x87 }); // not authorized
@@ -2979,13 +3038,11 @@ export default class MQTTServer {
                 if (client._will && reason !== 'disconnected') {
                     this.publishWill(client);
                 }
-                client.destroy();
-            } else {
-                client.destroy();
             }
         } catch (e) {
             this.adapter.log.warn(`Client [${client.id}] Cannot close client: ${e as Error}`);
         }
+        client.destroy();
     }
 
     private validateRequest(
@@ -2994,6 +3051,12 @@ export default class MQTTServer {
     ): boolean {
         if (this.config.user && !client.authenticated) {
             this.adapter.log.warn(`Client [${client.id}] sends ${type} after unsuccessful authentication. Ignore!`);
+            return false;
+        }
+
+        if (!client._accepted) {
+            // sent along with a CONNECT that was rejected (MQTT-3.1.4-6)
+            this.adapter.log.debug(`Client [${client.id}] sends ${type} without accepted CONNECT. Ignore!`);
             return false;
         }
 
@@ -3062,10 +3125,24 @@ export default class MQTTServer {
                     properties?: {
                         sessionExpiryInterval?: number;
                         receiveMaximum?: number;
+                        maximumPacketSize?: number;
                         authenticationMethod?: string;
                         authenticationData?: Buffer;
                     };
                 }): void => {
+                    const invalid = findConnectError(options, client.protocolVersion);
+                    if (invalid) {
+                        this.adapter.log.warn(
+                            `Client from ${client.stream?.remoteAddress} rejected: CONNECT with ${invalid.reason}`,
+                        );
+                        if (client.protocolVersion === 5) {
+                            client.connack({ reasonCode: invalid.reasonCode });
+                        }
+                        // MQTT 3.1.1 has no code for it, the connection is just closed (MQTT-3.1.4-1)
+                        client.close();
+                        return;
+                    }
+
                     if (!options.clientId) {
                         // An empty client ID is only allowed when the client does not ask for a stored
                         // session (MQTT-3.1.3-7/-8); MQTT 3.1 requires 1 to 23 characters. The broker
@@ -3213,6 +3290,11 @@ export default class MQTTServer {
                         client._scramServerFinal = undefined;
                         this.clients[client.id] = client;
                         client._accepted = true;
+                        if (!client.isOpen) {
+                            // gone in the meantime, or the CONNACK is above its maximum packet size
+                            this.clientClose(client, 'closed before the CONNACK was sent');
+                            return;
+                        }
                         this.updateClients();
 
                         // The client is back before its will was published, so it must not be sent
@@ -3229,33 +3311,20 @@ export default class MQTTServer {
                             // payload: the will payload. string
                             // qos:     will qos level. number
                             // retain:  will retain a flag. boolean
-                            client._will = JSON.parse(JSON.stringify(options.will));
+                            client._will = { ...options.will };
                             client._willDelayInterval =
                                 client.protocolVersion === 5 ? (options.will.properties?.willDelayInterval ?? 0) : 0;
-                            let id;
-                            if (this.topic2id[client._will.topic]) {
-                                id =
-                                    this.topic2id[client._will.topic].id ||
-                                    convertTopic2id(
-                                        client._will.topic,
-                                        false,
-                                        this.config.prefix,
-                                        this.adapter.namespace,
-                                        this.config.dotToUnderscore,
-                                    );
-                            } else {
-                                id = convertTopic2id(
+                            const id =
+                                this.topic2id[client._will.topic]?.id ||
+                                convertTopic2id(
                                     client._will.topic,
                                     false,
                                     this.config.prefix,
                                     this.adapter.namespace,
                                     this.config.dotToUnderscore,
                                 );
-                            }
                             this.checkObject(id, client._will.topic, options.will.payload)
                                 .then(() => {
-                                    // something went wrong while JSON.parse, so the payload of last will not be handled correctly as buffer
-                                    client._will.payload = options.will!.payload;
                                     this.adapter.log.debug(
                                         `Client [${client.id}] with last will ${JSON.stringify(client._will)}`,
                                     );
@@ -3897,7 +3966,7 @@ export default class MQTTServer {
                         this.adapter.log.warn(
                             `Client [${client.id}] sent AUTH with the wrong method "${method ?? ''}"`,
                         );
-                        this.rejectAuthentication(client, !!client.authenticated);
+                        this.rejectAuthentication(client);
                         return;
                     }
 
@@ -3916,7 +3985,7 @@ export default class MQTTServer {
                         this.adapter.log.warn(
                             `Client [${client.id}] sent AUTH with the unexpected reason code ${packet.reasonCode}`,
                         );
-                        this.rejectAuthentication(client, !!client.authenticated);
+                        this.rejectAuthentication(client);
                         return;
                     }
 
@@ -3970,9 +4039,9 @@ export default class MQTTServer {
                     );
                 },
             );
-            client.on('packetTooLarge', (packet: { topic: string }) =>
+            client.on('packetTooLarge', (packet: { cmd: string; topic?: string }) =>
                 this.adapter.log.debug(
-                    `Client [${client.id}] Message for "${packet.topic}" not sent, it is larger than the maximum packet size of the client (${client.maximumPacketSize} bytes)`,
+                    `Client [${client.id}] ${packet.topic === undefined ? packet.cmd.toUpperCase() : `Message for "${packet.topic}"`} not sent, it is larger than the maximum packet size of the client (${client.maximumPacketSize} bytes)`,
                 ),
             );
 
@@ -4002,6 +4071,7 @@ export default class MQTTServer {
      *   timeout was also reset by our own writes, and WebSocket connections had no timeout at all.
      * - a connection that did not complete its CONNECT within the connect timeout is closed, so half open
      *   sockets (port scanners, a stuck authentication) do not stay forever.
+     * - a connection that is being closed, but whose last packet cannot be sent, is cut off.
      */
     private checkIdle(): void {
         const now = Date.now();
@@ -4009,7 +4079,12 @@ export default class MQTTServer {
         // io-package.json); it is only read so that the tests can use a short time.
         const connectTimeout = (parseInt(this.config.connectTimeout as unknown as string, 10) || 30) * 1000;
         for (const client of this.connections) {
-            if (!client._accepted) {
+            if (client.closingSince) {
+                // the peer does not take the last packet, so the stream never ends by itself
+                if (now - client.closingSince > CLOSE_TIMEOUT) {
+                    client.stream.destroy();
+                }
+            } else if (!client._accepted) {
                 if (now - client.openedAt > connectTimeout) {
                     this.adapter.log.debug(
                         `Connection from ${plainAddress(client.stream?.remoteAddress)} closed: no CONNECT within ${connectTimeout / 1000} seconds`,
