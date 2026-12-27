@@ -119,7 +119,11 @@ describe('MQTT server: messages of a resumed session', function () {
                 client.of('pubrel').map((p: any) => p.messageId),
                 [out.messageId],
             );
-            assert.deepStrictEqual(client.messages(), [`${topic}=while offline`]);
+            assert.deepStrictEqual(client.messages(), [
+                `${topic}=while offline`,
+                // MQTT 5: the own message too
+                ...(version === 5 ? [`${topic}=from the client`] : []),
+            ]);
             assert.ok(watcher.messages().includes(`${topic}=from the client`), 'the message of the client is not lost');
         });
     }
@@ -869,5 +873,149 @@ describe('MQTT server protocol: properties of a message', function () {
             client.of('publish').map(packet => packet.properties?.contentType),
             ['application/json', undefined],
         );
+    });
+});
+
+describe('MQTT server protocol: what only MQTT 5 clients get', function () {
+    this.timeout(10000);
+    let broker: Broker;
+    let watcher: RawClient;
+    let messageId = 1;
+
+    const connect = (
+        clientId: string,
+        protocolVersion: 4 | 5,
+        options?: Partial<RawClientOptions>,
+    ): Promise<RawClient> => broker.connect({ clientId, protocolVersion, ...options });
+
+    const publish = (client: RawClient, topic: string, payload: string): void =>
+        client.connection.publish({ topic, payload, qos: 1, messageId: messageId++, retain: false });
+
+    before(async () => {
+        broker = await startBroker(++port, { binaryTopics: 'only5/image' });
+        watcher = await connect('only5Watcher', 4);
+        await watcher.subscribe('will/#');
+    });
+
+    after(() => broker.stop());
+
+    it('the own message, unless subscribed with "No Local"', async () => {
+        const received: string[][] = [];
+        for (const [version, options] of [
+            [4, {}],
+            [5, {}],
+            [5, { nl: true }],
+        ] as [4 | 5, any][]) {
+            const client = await connect(`own${received.length}`, version);
+            await client.subscribe('only5/own', 0, options);
+            publish(client, 'only5/own', 'v');
+            await wait(150);
+            received.push(client.messages());
+        }
+        assert.deepStrictEqual(received, [[], ['only5/own=v'], []]);
+    });
+
+    it('the will of a connection that is taken over is published', async () => {
+        const will = { topic: '', payload: 'offline', qos: 0, retain: false };
+        const takeOver = async (
+            name: string,
+            version: 4 | 5,
+            clean: boolean,
+            willDelayInterval?: number,
+        ): Promise<void> => {
+            const properties = version === 5 ? { sessionExpiryInterval: 60 } : undefined;
+            for (let i = 0; i < 2; i++) {
+                const client = await connect(name, version, {
+                    clean: i ? clean : false,
+                    properties,
+                    will: i
+                        ? undefined
+                        : {
+                              ...will,
+                              topic: `will/${name}`,
+                              properties: version === 5 ? { willDelayInterval } : undefined,
+                          },
+                });
+                await wait(20);
+                publish(client, `will/${name}`, `online${i}`);
+                await wait(100);
+            }
+        };
+        await takeOver('old', 4, false);
+        await takeOver('noDelay', 5, false, 0);
+        await takeOver('delayResumed', 5, false, 30);
+        await takeOver('delayClean', 5, true, 30);
+        assert.deepStrictEqual(
+            watcher.messages().filter(m => m.endsWith('=offline')),
+            ['will/noDelay=offline', 'will/delayClean=offline'],
+        );
+        const noDelay = watcher.messages().filter(m => m.startsWith('will/noDelay'));
+        assert.strictEqual(noDelay[noDelay.length - 1], 'will/noDelay=online1');
+    });
+
+    it('all messages that were published while the client was offline', async () => {
+        const session = (version: 4 | 5): Promise<RawClient> =>
+            connect(`only5Queue${version}`, version, {
+                clean: false,
+                properties: version === 5 ? { sessionExpiryInterval: 60 } : undefined,
+            });
+        for (const version of [4, 5] as const) {
+            const client = await session(version);
+            await client.subscribe('only5/queue', 1);
+            await client.subscribe('only5/image', 1);
+            client.close();
+        }
+        await wait(50);
+        const change = (val: string): void =>
+            broker.server.onStateChange('mqtt.0.only5.queue', {
+                val,
+                ack: false,
+                from: 'system.adapter.admin.0',
+            });
+        publish(watcher, 'only5/queue', '1');
+        await wait(50);
+        change('io1');
+        await wait(50);
+        publish(watcher, 'only5/queue', '2');
+        await wait(50);
+        change('io2');
+        publish(watcher, 'only5/image', 'image1');
+        await wait(50);
+        publish(watcher, 'only5/image', 'image2');
+        await wait(50);
+        const received: Record<number, string[]> = {};
+        for (const version of [4, 5] as const) {
+            const client = await session(version);
+            await wait(900);
+            received[version] = client.messages();
+        }
+        // a state of ioBroker and a file only have one current value
+        assert.deepStrictEqual(received, {
+            4: ['only5/queue=io2', 'only5/image=image2'],
+            5: ['only5/queue=1', 'only5/queue=2', 'only5/queue=io2', 'only5/image=image2'],
+        });
+    });
+
+    it('not more than 1000 stored messages, the oldest ones are dropped', async () => {
+        const options = { clean: false, properties: { sessionExpiryInterval: 60 } };
+        const client = await connect('only5Limit', 5, options);
+        await client.subscribe('only5/limit', 1);
+        client.close();
+        await wait(50);
+        const session = broker.server.persistentSessions.only5Limit;
+        const message = { cmd: 'publish', published: true, topic: 'only5/limit', qos: 1, ts: 1 };
+        for (let i = 0; i < 1000; i++) {
+            session._messages.push({ ...message, payload: i });
+        }
+        const warnings: string[] = [];
+        const { warn } = broker.adapter.log;
+        broker.adapter.log.warn = (text: string) => warnings.push(text);
+        publish(watcher, 'only5/limit', 'a');
+        publish(watcher, 'only5/limit', 'b');
+        await wait(100);
+        broker.adapter.log.warn = warn;
+        assert.strictEqual(session._messages.length, 1000);
+        assert.strictEqual(session._messages[0].payload, 2);
+        assert.strictEqual(warnings.length, 1);
     });
 });

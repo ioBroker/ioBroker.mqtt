@@ -77,10 +77,11 @@ Supported MQTT 5 features:
 - Reason codes on CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK and DISCONNECT. A client that breaks the protocol learns why it is disconnected
 - **Payload Format Indicator, Content Type, Response Topic, Correlation Data and User Properties** - are passed on with the message, so clients can also use the request/response pattern of MQTT 5. A value that is changed in ioBroker has none of them
 - **Topic aliases** - up to 32 per connection, announced in the CONNACK
-- **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active
+- **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active. Without this option it gets its own messages like every other subscriber
 - **Subscription option "Retain Handling"** - `1` sends the value the broker already has only for a new subscription, not again when the client subscribes to the same filter once more, `2` tells the broker not to send the value it already has on subscribe, which otherwise happens when "Publish own states on connect" is enabled
 - **Subscription option "Retain As Published"** - the RETAIN flag of a message forwarded to a MQTT 5 subscriber follows the standard: a value the broker delivers because the subscription was just established is retained, everything forwarded afterwards has RETAIN `0` unless the subscription asked to keep the flag it was published with
 - **Clean Start** and **Session Expiry Interval** - replace the "clean session" flag. "Clean Start" begins a new session instead of resuming the old one. The interval says how long the session is kept after the connection ended: `0` (or no value) ends it with the connection, a larger value keeps it for that time, at most 24 hours. The CONNACK names the interval if the broker uses another one than the client asked for, and the client can change it with its DISCONNECT. The "Force clean session" setting still overrules both
+- **Stored messages** - a client with a session gets every QoS 1/2 message that clients published while it was offline, at most the last 1000. Of a value that ioBroker changed it gets the current one
 - **DISCONNECT with reason code** - with `0x04` the client asks for its last will although it disconnects itself
 - **Subscription identifiers** - a client learns on every message which of its subscriptions matched
 - **Message Expiry Interval** - a value whose lifetime has passed is no longer handed out on subscribe and is dropped from the queue of an offline client instead of being delivered late. Messages that are still alive carry their remaining lifetime. The ioBroker state itself is never deleted, only the delivery stops
@@ -115,6 +116,11 @@ stores every value in the States DB and publishes with the flag the `Publish mes
 "retain" flag` setting defines, so a reconnecting client finds the last value. MQTT 5 clients get
 what the standard prescribes instead, which they can control themselves through "Retain Handling"
 and "Retain As Published".
+
+Three more rules of the standard only apply to MQTT 5 clients, because many MQTT 3.1.1 devices rely on
+the behaviour of the adapter: a MQTT 3.1.1 client does not get its own messages back, after being
+offline it gets only the newest message of each topic, and its last will is not published when it
+connects again while the broker still considers the old connection alive.
 
 ### Client settings
 - **URL** - name or ip address of the broker/server. Like `localhost`.
@@ -275,6 +281,8 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Server mode, MQTT 5: a client that sends packets the standard does not allow is disconnected with the reason, and a message that is dropped (ignored or too long topic) is no longer confirmed as delivered
 - (@Schimi1983) Server mode: a topic with `+` or `#` in its name is forwarded with `_` instead, and `sendMessage2Client` refuses such a topic. Other clients end the connection when they receive one
 - (@Schimi1983) Server mode, MQTT 5: content type, payload format, response topic, correlation data and user properties of a message reach the subscribers
+- (@Schimi1983) Server mode, MQTT 5: a client gets its own messages back like with every other broker, unless it subscribes with "No Local". MQTT 3.1.1 clients still do not get them
+- (@Schimi1983) Server mode, MQTT 5: an offline client gets all messages that were published in the meantime (at most 1000) instead of only the newest one per topic, and the last will is published when a new connection takes over the old one. Nothing changes for MQTT 3.1.1
 - (@Schimi1983) Server mode: a topic that is stored as file also reaches offline clients with a stored session, and new subscribers if it was published as retained
 - (@Schimi1983) Server mode, WebSocket: the subprotocol `mqtt` is confirmed when a client offers several ones
 

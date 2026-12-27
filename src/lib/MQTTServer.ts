@@ -63,6 +63,8 @@ type MqttMessage = {
     cmd?: 'pubreq' | 'publish' | 'pubrel';
     dup?: boolean;
     binary?: boolean;
+    /** A client published it, it is not a value from ioBroker */
+    published?: boolean;
     /** The PUBLISH went out at least once, so sending it again is a redelivery (DUP 1, MQTT-3.3.1-1) */
     sent?: boolean;
     /** QoS 2 sent by us: the client answered with PUBREC and we sent PUBREL, only PUBCOMP is missing */
@@ -111,6 +113,8 @@ interface PersistentSession {
     lifetime: number;
     /** Protocol level of the last connection, it decides which properties a message carries */
     protocolVersion: number;
+    /** Messages were dropped since the client is offline, logged only once */
+    overflow?: boolean;
 }
 
 /**
@@ -198,6 +202,9 @@ function sendableTopic(topic: MqttTopic): MqttTopic {
 
 /** A timer of Node.js cannot run longer (2^31 - 1 ms, 24.8 days) */
 const MAX_TIMEOUT_SECONDS = 2147483;
+
+/** How many messages of other clients the broker stores for a MQTT 5 client that is offline */
+const MAX_STORED_MESSAGES = 1000;
 
 /** How long a connection may take to send its last packet (ms) before it is cut off */
 const CLOSE_TIMEOUT = 5000;
@@ -770,9 +777,11 @@ export default class MQTTServer {
     /**
      * Whether a message may go to a client or offline session at all, apart from its subscriptions.
      *
-     * A client does not get its own message back. With `extraSet` it normally gets its own command,
-     * because "get" and "set" then use different topics. A value it reported itself (ack=true) is
-     * not sent back: a device that confirms a command got its own confirmation again (#349).
+     * A MQTT 5 client gets its own messages like every other subscriber, unless it subscribed with
+     * "No Local" (MQTT-3.3.4-2). MQTT 3.1.1 has no such option, and devices that use one topic for
+     * command and status would react to themselves, so they do not get them back. An exception is an
+     * own command with `extraSet`, because "get" and "set" then use different topics. A value the
+     * device reported itself (ack=true) is still not sent back (#349).
      *
      * @param clientId The client or session
      * @param state The state that would be sent
@@ -780,7 +789,11 @@ export default class MQTTServer {
      * @returns Whether the message may be sent
      */
     private mayReceive(clientId: string, state: ioBroker.State | null | undefined, publish: PublishInfo): boolean {
-        return clientId !== publish.publisher || this.isCommand(state);
+        return (
+            clientId !== publish.publisher ||
+            (this.clients[clientId] ?? this.persistentSessions[clientId])?.protocolVersion === 5 ||
+            this.isCommand(state)
+        );
     }
 
     /**
@@ -1548,7 +1561,8 @@ export default class MQTTServer {
 
         // Binary states are delivered as raw files via sendBinaryState2Client, never as a
         // (URL) string message. Skip here so the file URL is not published as the payload.
-        if (options.payload === undefined && this.topic2id[this.id2topic[id]]?.obj?.native?.binary) {
+        const binary = !!this.topic2id[this.id2topic[id]]?.obj?.native?.binary;
+        if (binary && options.payload === undefined) {
             cb(null, undefined, client);
             return;
         }
@@ -1575,10 +1589,12 @@ export default class MQTTServer {
                     ts: Date.now(),
                     count: 0,
                     messageId: 0,
+                    published: !!publish,
                 },
                 {
                     qos: messageQos,
                     retain: this.effectiveRetain(client, subscriptions, retain ?? false, delivery),
+                    binary,
                 },
                 client,
             );
@@ -2959,22 +2975,44 @@ export default class MQTTServer {
     }
 
     /**
-     * Keeps a message for the session of a client that is offline. Of the messages that were not
-     * sent yet only the newest one per topic is kept. One that was sent, or that the client itself is
-     * still sending with QoS 2, belongs to an exchange that is finished after the reconnect
-     * (MQTT-4.4.0-1).
+     * Stores a message for a session whose client is not connected.
      *
-     * @param session The session of the offline client
-     * @param message The message to keep
+     * A MQTT 5 session gets every message that clients published (MQTT-4.5.0-1), at most
+     * MAX_STORED_MESSAGES. For a MQTT 3.1.1 session only the newest one per topic is kept, as always,
+     * because small devices are not made for hundreds of old values. The same applies to values from
+     * ioBroker, which are states and no messages, and to files, because of their size. A message that
+     * was already sent belongs to an exchange that has to be finished, so it is never replaced.
+     *
+     * @param session The offline session
+     * @param message The message
      */
     private queueForSession(session: PersistentSession, message: MqttMessage): void {
         const messages = session._messages;
-        const index = messages.findIndex(m => m.topic === message.topic && m.cmd === 'publish' && !m.sent);
-        if (index === -1) {
-            messages.push(message);
-        } else if (message.ts! >= messages[index].ts!) {
-            messages[index] = message;
+        const isKept = (m: MqttMessage): boolean => session.protocolVersion === 5 && !!m.published && !m.binary;
+        const isWaiting = (m: MqttMessage): boolean => m.cmd === 'publish' && !m.sent;
+
+        if (!isKept(message)) {
+            const index = messages.findIndex(m => m.topic === message.topic && isWaiting(m) && !isKept(m));
+            if (index !== -1) {
+                if (message.ts! < messages[index].ts!) {
+                    return;
+                }
+                // the new one goes to the end, behind the messages that came in between (MQTT-4.6.0-6)
+                messages.splice(index, 1);
+            }
+        } else if (messages.filter(isKept).length >= MAX_STORED_MESSAGES) {
+            const index = messages.findIndex(m => isWaiting(m) && isKept(m));
+            if (index !== -1) {
+                messages.splice(index, 1);
+            }
+            if (!session.overflow) {
+                session.overflow = true;
+                this.adapter.log.warn(
+                    `Client [${session.id}] is offline and has more than ${MAX_STORED_MESSAGES} stored messages, the oldest ones are dropped`,
+                );
+            }
         }
+        messages.push(message);
     }
 
     /**
@@ -3432,6 +3470,7 @@ export default class MQTTServer {
                         client._messages = [];
                         if (session) {
                             session.connected = true;
+                            session.overflow = false;
                             session.lifetime = lifetime;
                             session.protocolVersion = client.protocolVersion;
                             this.persistentSessions[client.id] = session;
@@ -3443,6 +3482,20 @@ export default class MQTTServer {
                             client._resumedMessages = client._pendingMessages.length;
                             client._messages = session._messages.filter(m => m.cmd !== 'publish');
                             session._messages = client._messages;
+                        }
+
+                        // The will of the connection that was just taken over. MQTT 5 only leaves it out
+                        // when the session goes on within the will delay (MQTT-3.1.2-8, MQTT-3.1.4-3). A
+                        // MQTT 3.1.1 device that connects again quickly is not reported as offline, as
+                        // before.
+                        if (
+                            previous?._will &&
+                            previous !== client &&
+                            previous.protocolVersion === 5 &&
+                            !(sessionPresent && previous._willDelayInterval)
+                        ) {
+                            previous._willDelayInterval = 0;
+                            this.publishWill(previous);
                         }
 
                         client.connack({
