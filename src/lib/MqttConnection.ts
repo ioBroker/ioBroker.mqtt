@@ -227,6 +227,11 @@ export default class MqttConnection extends EventEmitter {
         }
     }
 
+    /** Whether packets can still be sent on this connection */
+    get isOpen(): boolean {
+        return !this.destroyed && this.stream.writable !== false;
+    }
+
     /**
      * Serializes one packet onto the socket.
      *
@@ -239,7 +244,7 @@ export default class MqttConnection extends EventEmitter {
      * @returns false if the packet was dropped, because the peer does not accept one of this size
      */
     private send(cmd: string, packet: OutgoingPacket): boolean {
-        if (this.destroyed || this.stream.writable === false) {
+        if (!this.isOpen) {
             return true;
         }
         packet.cmd = cmd;
