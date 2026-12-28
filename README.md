@@ -257,6 +257,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Completed the translations of the settings in Spanish, French, Italian, Dutch, Polish and Portuguese
 - (@Schimi1983) The port in the settings can no longer be higher than 65535
 - (@Schimi1983) `sendTo` with an unknown command, or with `test` without a message, is answered with an error instead of not at all
+- (@GermanBluefox) Redundant pair of js-controller: supports the mode `warm`. The instance already runs on the second host and takes over within a few seconds, without a port or a connection before that
 
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)
