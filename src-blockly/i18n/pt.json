@@ -2,7 +2,7 @@
     "mqtt_anyInstance": "Todas as instâncias",
     "mqtt_message": "Mensagem",
     "mqtt_retain": "Retain",
-    "mqtt_sendmessage": "MQTT mensagem",
-    "mqtt_tooltip": "Enviar uma mensagem sobre um tópico definido pelo usuário",
-    "mqtt_topic": "Assunto (Topic)"
+    "mqtt_sendmessage": "Mensagem MQTT",
+    "mqtt_tooltip": "Publica uma mensagem em um topic escolhido livremente",
+    "mqtt_topic": "Topic"
 }

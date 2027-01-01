@@ -3,6 +3,6 @@
     "mqtt_message": "Nachricht",
     "mqtt_retain": "Retain",
     "mqtt_sendmessage": "MQTT-Nachricht",
-    "mqtt_tooltip": "Sendet eine Nachricht an ein benutzerdefiniertes Thema",
-    "mqtt_topic": "Thema (Topic)"
+    "mqtt_tooltip": "Veröffentlicht eine Nachricht auf einem frei wählbaren Topic",
+    "mqtt_topic": "Topic"
 }

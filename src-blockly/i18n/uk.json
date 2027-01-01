@@ -1,8 +1,8 @@
 {
-    "mqtt_anyInstance": "Всі екземпляри",
-    "mqtt_message": "Новини",
+    "mqtt_anyInstance": "Усі екземпляри",
+    "mqtt_message": "Повідомлення",
     "mqtt_retain": "Retain",
-    "mqtt_sendmessage": "MQTT повідомлення",
-    "mqtt_tooltip": "Надіслати повідомлення на певну тему користувача",
-    "mqtt_topic": "Головна (Topic)"
+    "mqtt_sendmessage": "Повідомлення MQTT",
+    "mqtt_tooltip": "Публікує повідомлення в довільно вибраний Topic",
+    "mqtt_topic": "Topic"
 }
