@@ -1,8 +1,8 @@
 {
     "mqtt_anyInstance": "Wszystkie instancje",
-    "mqtt_message": "Message",
+    "mqtt_message": "Wiadomość",
     "mqtt_retain": "Retain",
-    "mqtt_sendmessage": "MQTT",
-    "mqtt_tooltip": "Wysyłanie wiadomości na temat użytkownika określonego tematu",
-    "mqtt_topic": "Topi (Topic)"
+    "mqtt_sendmessage": "Wiadomość MQTT",
+    "mqtt_tooltip": "Publikuje wiadomość w dowolnie wybranym topiku",
+    "mqtt_topic": "Topik"
 }

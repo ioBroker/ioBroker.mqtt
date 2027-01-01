@@ -22,17 +22,17 @@ Historically, the 'MQ' in 'MQTT' came from IBM's MQ message queuing product line
 This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](https://github.com/adamvr/MQTT.js/)
 
 ## Configuration
-- **Type** - Select "Client" (If you want to receive and send messages to another broker) or "Server" if you want to create your own MQTT broker.
+- **Mode** - Select "Client (connects to a broker)" (If you want to receive and send messages to another broker) or "Server (is the broker)" if you want to create your own MQTT broker.
 
 ### Server settings
-- **WebSockets** - if parallel to TCP Server, the WebSocket MQTT Server should run.
+- **Use WebSockets** - if parallel to TCP Server, the WebSocket MQTT Server should run.
 - **Port** - Port where the server will run (Default 1883). **WebSockets** will always run on port+1 (Default 1884)
-- **SSL** - If TCP and WebSockets should run as secure server.
-- **Authentication/Credentials** - Credentials from the central credential storage, see [Credentials](#credentials). If selected, the two fields below are not used.
-- **Authentication/Username** - If authentication is required, you can specify the username. It is suggested to always use SSL with authentication to not send passwords over unsecure connection.  
-- **Authentication/Password** - Password for user.
+- **Secure (SSL)** - If TCP and WebSockets should run as secure server.
+- **Authentication settings/Credentials** - Credentials from the central credential storage, see [Credentials](#credentials). If selected, the two fields below are not used.
+- **Authentication settings/User** - If authentication is required, you can specify the username. It is suggested to always use SSL with authentication to not send passwords over unsecure connection.  
+- **Authentication settings/Password** - Password for user.
 - **Mask to publish own states** - Pattern to filter ioBroker states, which will be sent to clients. You can use wildcards to specify a group of messages, e.g., `*.memRss, mqtt.0.*` to get all memory states of all adapters and all states of adapter `mqtt.0`. An entry with `!` in front excludes states, e.g. `javascript.0.*, !javascript.0.private.*`; an exclusion without wildcard also covers everything below it. A new instance shows `mqtt.0.*` here; on its first start this is changed to the own instance (e.g. `mqtt.2.*`)
-- **Publish only on change** - New messages will be sent to a client only if the state value changes. Every message sent by a client is accepted and forwarded to the other clients once, even if the value does not change; that does not depend on this setting.
+- **Publish/update only in case of change** - New messages will be sent to a client only if the state value changes. Every message sent by a client is accepted and forwarded to the other clients once, even if the value does not change; that does not depend on this setting.
 - **Publish own states on connect** - by every client connection the all known states will be sent to a client (defined by the state mask), to tell him which states the ioBroker has.
 - **Send all states again every (s)** - Every this many seconds each client gets the values of its subscriptions again, as on connect, even if they did not change. **Do not replay topics** and *Only retained values* apply, so a command is not executed again. A client that is still receiving the previous round is skipped. 0 (default) = off.
 - **On subscribe send** - What a client gets right after it subscribes to a topic: *All known values* (every value ioBroker has), *Only retained values* (like other MQTT brokers, the default for new instances: only values that were published with the "retain" flag or set in ioBroker, so a command that was sent without "retain" is not repeated every time the device reconnects) or *Nothing*. *Only retained values* applies to **Publish own states on connect** too. Up to version 9.3.0 this was the checkbox "Publish states on subscribe": on becomes *All known values*, off becomes *Nothing*.
@@ -40,8 +40,8 @@ This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](
 - **Trace output for every message** - Debug outputs.
 - **Send states (ack=true) too** - Normally only the states/commands with `ack=false` will be sent to partner. If this flag is set, every state independent of ack will be sent to partner. 
 - **Use different topic names for set and get** - if active, so every state will have two topics: `adapter/instance/stateName` and `adapter/instance/stateName/set`. In this case, a topic with `/set` will be used to send non acknowledged commands (ack: false) and topic without `/set` to receive state updates (with ack: true). A client gets the commands it sent back in this mode, but not the values it reported itself (ack: true). A command reaches a client that subscribed to the `/set` topic, e.g. `zwave/+/+/set`. A MQTT 3.1.1 client also gets it if it subscribed only to the topic without `/set`.
-- **Interval before sending topics by connection** - Pause between connection and when all topics will be sent to a client (if activated).
-- **Send interval** - Interval between packets by sending all topics (if activated). Used only by once after the connection establishment.
+- **Delay before sending topics to clients after connect** - Pause between connection and when all topics will be sent to a client (if activated).
+- **Send delay** - Interval between packets by sending all topics (if activated). Used only by once after the connection establishment.
 - **Force clean session** - Overwrite the client settings and clear or keep the session.
 - **Publish messages without "retain" flag** - Send messages to other clients without a retain flag (read more in the next paragraph)
 - **Ignored Topics** - You can provide certain topics that will be ignored by the broker. This is useful if you want to reduce some chatty clients. Entries are separated by comma (spaces around the comma are allowed) and can be written as ioBroker ID (`evcc.loadpoints.*.planSoc`, with or without `mqtt.0.`) or as MQTT topic filter (`homeassistant/#`, `instar/+/alarm`). `*` and `#` match any number of characters at any position, `+` exactly one level, and a trailing `.*` or `/#` also matches the parent itself. An entry without wildcard matches this topic and everything below it, but not a part of a name: `evcc` matches `evcc.site`, but not `evccTitle`, and to match a level at any position write `*.alarm.*`. The same rules apply to **Binary topics**.
@@ -120,32 +120,32 @@ and "Retain As Published".
 
 Three more rules of the standard only apply to MQTT 5 clients, because many MQTT 3.1.1 devices rely on
 the behaviour of the adapter: a MQTT 3.1.1 client does not get its own messages back (only with
-"Publish only on change" switched off and "Send states (ack=true) too" switched on), after being
+"Publish/update only in case of change" switched off and "Send states (ack=true) too" switched on), after being
 offline it gets only the newest message of each topic (a message that was already sent but not
 confirmed is repeated before it), and its last will is not published when it connects again while the
 broker still considers the old connection alive.
 
 ### Client settings
-- **URL** - name or ip address of the broker/server. Like `localhost`.
+- **Broker address (IP or host name)** - name or ip address of the broker/server. Like `localhost`.
 - **Port** - Port of the MQTT broker. By default, 1883
-- **Secure** - If secure (SSL) connection must be used.
+- **Secure (SSL)** - If secure (SSL) connection must be used.
 - **Public certificate / Private certificate / Chained certificate** - Only if the broker asks for a client certificate (e.g. mosquitto with `require_certificate true`): the certificate of this client and its private key, selected from the certificates of ioBroker (System settings → Certificates). A chained certificate (the intermediate certificates) is sent along with it. These fields do not change which brokers are trusted: for a broker with a self-signed certificate use **Use Self-Signed-Certificate** with its root certificate, or switch off **Reject unauthorized servers**. Leave them empty if the broker does not ask for a client certificate.
 - **Credentials** - Credentials from the central credential storage, see [Credentials](#credentials). If selected, user and password below are not used.
 - **User** - if broker required authentication, define here the username.
 - **Password** - if the username is not empty, the password must be set. It can be empty.
 - **Password confirmation** - repeat here the password.
 - **MQTT version** - Protocol level used to connect to the broker: MQTT 5.0 (default for new instances), MQTT 3.1.1 or the legacy MQTT 3.1. If the broker refuses the selected version, the adapter logs a warning and falls back to MQTT 3.1.1.
-- **Subscribe Patterns** - Subscribe by the pattern. See the chapter "Examples of using wildcards" to define the pattern. '#' to subscribe for all topics. `mqtt/0/#,javascript/#` to subscribe for states of `mqtt.0` and `javascript`. An empty field also subscribes to all topics. The topics are subscribed with the "Default QoS" of the instance; if the broker refuses a subscription, the log shows a warning
+- **Subscribe patterns** - Subscribe by the pattern. See the chapter "Examples of using wildcards" to define the pattern. '#' to subscribe for all topics. `mqtt/0/#,javascript/#` to subscribe for states of `mqtt.0` and `javascript`. An empty field also subscribes to all topics. The topics are subscribed with the "Default QoS" of the instance; if the broker refuses a subscription, the log shows a warning
 - **Do not subscribe** - The adapter subscribes to nothing and only sends ioBroker states to the broker. Use it if ioBroker should only report values
-- **Publish only on change** - Store incoming messages only if the payload differs from the actual stored.
-- **Mask to publish own states** - Mask for states, that must be published to broker. '*' - to publish all states. 'io.yr.*,io.hm-rpc.0.*' to publish states of `yr` and `hm-rpc` adapter. An entry with `!` in front is not published, e.g. `*, !system.*, !javascript.0.private.*` publishes everything except these states (also not with "Publish all states at start"); an exclusion without wildcard also covers everything below it. A new instance shows `mqtt.0.*` here; on its first start this is changed to the own instance (e.g. `mqtt.2.*`)  
-- **Publish all states at start** - Publish all states (defined by the state mask) every time by connection establishment to announce own available states and their values. A state whose object is missing is skipped with a warning.
+- **Publish/update only in case of change** - Store incoming messages only if the payload differs from the actual stored.
+- **Mask to publish own states** - Mask for states, that must be published to broker. '*' - to publish all states. 'io.yr.*,io.hm-rpc.0.*' to publish states of `yr` and `hm-rpc` adapter. An entry with `!` in front is not published, e.g. `*, !system.*, !javascript.0.private.*` publishes everything except these states (also not with "Publish own states on connect"); an exclusion without wildcard also covers everything below it. A new instance shows `mqtt.0.*` here; on its first start this is changed to the own instance (e.g. `mqtt.2.*`)  
+- **Publish own states on connect** - Publish all states (defined by the state mask) every time by connection establishment to announce own available states and their values. A state whose object is missing is skipped with a warning.
 - **Send all states again every (s)** - Publishes all states (defined by the state mask) again every this many seconds, even if they did not change, e.g. for a broker or a dashboard that forgets values after a while. Nothing is sent while the broker is not connected. 0 (default) = off.
-- **Prefix for topics** - The prefix can be defined for own states. Like `/var/ioBroker/`. Name of topics will be, for example, published with the name `/var/ioBroker/ping/192-168-1-5`.
-- **Test connection** - Press the button to check the connection to broker. Adapter must be enabled before. The test uses the TLS settings of the instance (client certificate, root certificate, "Reject unauthorized servers").
+- **Prefix for all topics** - The prefix can be defined for own states. Like `/var/ioBroker/`. Name of topics will be, for example, published with the name `/var/ioBroker/ping/192-168-1-5`.
+- **Test connection to the broker** - Press the button to check the connection to broker. Adapter must be enabled before. The test uses the TLS settings of the instance (client certificate, root certificate, "Reject unauthorized servers").
 - **Send states (ack=true) too** - Normally only the states/commands with `ack=false` will be sent to partner. If this flag is set, every state independent of ack will be sent to a partner. 
 - **Use different topic names for set and get** - if active, so every state will have two topics: `adapter/instance/stateName` and `adapter/instance/stateName/set`. In this case, a topic with `/set` will be used to send non acknowledged commands (ack: false) and topic without `/set` to receive state updates (with ack: true).
-- **Send state object as mqtt message** - The client sends the states as parsed string JSON objects to the broker (example parsed string JSON object: `{"val":true,"ack":true,"ts":1584690242021,"q":0,"from":"system.adapter.deconz.0","user":"system.user.admin","lc":1584624242021,"expire":true}`); if not the values `states.val` is sent as a single value (example state.val as single value: `true`)
+- **Send state object as MQTT message** - The client sends the states as parsed string JSON objects to the broker (example parsed string JSON object: `{"val":true,"ack":true,"ts":1584690242021,"q":0,"from":"system.adapter.deconz.0","user":"system.user.admin","lc":1584624242021,"expire":true}`); if not the values `states.val` is sent as a single value (example state.val as single value: `true`)
 - **Persistent Session** - When checked, the broker saves the session information of the adapter. This means it tracks which messages have been sent/received by the adapter (only QoS Level 1 and 2) and to which topics the adapter has subscribed. This information survives a disconnect and reconnect of the adapter. This also works with MQTT 5.
 
 ### Credentials
@@ -163,9 +163,9 @@ so a server never runs without authentication by accident.
 ## Usage
 
 ### How to test mqtt client:
-- Set type to `Client`.
+- Set mode to `Client (connects to a broker)`.
 - Leave port on 1883.
-- Set URL as `broker.mqttdashboard.com`
+- Set broker address as `broker.mqttdashboard.com`
 - To get absolutely all topics(messages), set a pattern to `#`.
 - To receive all topics for `/4MS` set pattern to `/4MS/#`
 - To receive all topics for `/MS` and `/floorish` set pattern to `/4MS/#, /floorish/#`
@@ -264,6 +264,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (@Apollon77) Revised all texts and the translations
 - (@Schimi1983) The page of the adapter on iobroker.net shows the current documentation
 - (@Schimi1983) Completed the translations of the settings in Spanish, French, Italian, Dutch, Polish and Portuguese
 - (@Schimi1983) The port in the settings can no longer be higher than 65535
@@ -282,7 +283,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Server mode: states whose ID contains `#`, `+` or spaces (e.g. of the Shelly adapter) also reach clients with a wildcard subscription
 - (@Schimi1983) Server mode: a topic without a value or with an empty text is no longer sent as an empty message on subscribe, on connect or with "Send all states again", because that means "deleted" in MQTT. A change to an empty text is still sent
 - (@Schimi1983) Server mode: the stored value that a client published is sent on subscribe with at most the QoS it was published with. Values from ioBroker keep the QoS of the subscription
-- (@Schimi1983) Server mode: with "Publish only on change" switched off, messages between clients are forwarded at once and with the QoS they were published with, also without "Send states (ack=true) too". Before, that setting was needed as well
+- (@Schimi1983) Server mode: with "Publish/update only in case of change" switched off, messages between clients are forwarded at once and with the QoS they were published with, also without "Send states (ack=true) too". Before, that setting was needed as well
 - (@Schimi1983) Server mode, MQTT 5: shared subscriptions (`$share/...`) continue after a reconnect, a message for offline members is stored only once, and the same filter can be subscribed normally and in several groups
 - (@Schimi1983) Server mode, MQTT 5: "No Local" no longer holds back changes made in ioBroker shortly after an own message, and "Publish own states on connect" respects "Retain Handling"
 - (@Schimi1983) Server mode, MQTT 5: a client that sends packets the standard does not allow is disconnected with the reason, and a message that is dropped (ignored or too long topic) is no longer confirmed as delivered
@@ -320,7 +321,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 
 The MIT License (MIT)
 
-Copyright (c) 2014-2026, bluefox <dogafox@gmail.com>
+Copyright (c) 2014-2027, bluefox <dogafox@gmail.com>
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
