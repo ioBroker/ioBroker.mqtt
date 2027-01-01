@@ -13,6 +13,7 @@ const {
     clientId2objectId,
     idPattern2RegEx,
     isValidTopicFilter,
+    topicFilter2RegEx,
     plainAddress,
     publishDefaultFix,
     replayMode,
@@ -279,6 +280,37 @@ describe('Test convert version', function () {
             for (const filter of ['sport/tennis#', 'sport/tennis/#/ranking', 'sport+', 'a/b+/c', '', 'a\u0000b']) {
                 assert.strictEqual(isValidTopicFilter(filter), false, JSON.stringify(filter));
             }
+        });
+    });
+
+    describe('topicFilter2RegEx (MQTT-4.7)', () => {
+        const matches = (filter: string, topic: string): boolean => new RegExp(topicFilter2RegEx(filter)).test(topic);
+
+        it('follows the examples of the specification', () => {
+            for (const [filter, topic, expected] of [
+                ['sport/tennis/player1/#', 'sport/tennis/player1', true],
+                ['sport/tennis/player1/#', 'sport/tennis/player1/score/wimbledon', true],
+                ['sport/#', 'sport', true],
+                ['sport/#', 'sports', false],
+                ['#', 'a/b', true],
+                ['sport/tennis/+', 'sport/tennis/player1', true],
+                ['sport/tennis/+', 'sport/tennis/player1/ranking', false],
+                ['sport/+', 'sport', false],
+                ['sport/+', 'sport/', true],
+                ['+/+', '/finance', true],
+                ['/+', '/finance', true],
+                ['+', '/finance', false],
+                ['#', '$SYS/a', false],
+                ['+/monitor/Clients', '$SYS/monitor/Clients', false],
+                ['$SYS/#', '$SYS/monitor/Clients', true],
+            ] as [string, string, boolean][]) {
+                assert.strictEqual(matches(filter, topic), expected, `${filter} - ${topic}`);
+            }
+        });
+
+        it('takes all other characters literally', () => {
+            assert.strictEqual(matches('a.b/(x)*/+', 'a.b/(x)*/1.2.3'), true);
+            assert.strictEqual(matches('a.b/#', 'aXb/c'), false);
         });
     });
 

@@ -32,14 +32,14 @@ This adapter uses the MQTT.js library from [https://github.com/adamvr/MQTT.js/](
 - **Authentication settings/User** - If authentication is required, you can specify the username. It is suggested to always use SSL with authentication to not send passwords over unsecure connection.  
 - **Authentication settings/Password** - Password for user.
 - **Mask to publish own states** - Pattern to filter ioBroker states, which will be sent to clients. You can use wildcards to specify a group of messages, e.g., `*.memRss, mqtt.0.*` to get all memory states of all adapters and all states of adapter `mqtt.0`. An entry with `!` in front excludes states, e.g. `javascript.0.*, !javascript.0.private.*`; an exclusion without wildcard also covers everything below it. A new instance shows `mqtt.0.*` here; on its first start this is changed to the own instance (e.g. `mqtt.2.*`)
-- **Publish/update only in case of change** - New messages will be sent to a client only if the state value changes. Every message sent by the client will be accepted, even if the value does not change.
+- **Publish/update only in case of change** - New messages will be sent to a client only if the state value changes. Every message sent by a client is accepted and forwarded to the other clients once, even if the value does not change; that does not depend on this setting.
 - **Publish own states on connect** - by every client connection the all known states will be sent to a client (defined by the state mask), to tell him which states the ioBroker has.
 - **Send all states again every (s)** - Every this many seconds each client gets the values of its subscriptions again, as on connect, even if they did not change. **Do not replay topics** and *Only retained values* apply, so a command is not executed again. A client that is still receiving the previous round is skipped. 0 (default) = off.
 - **On subscribe send** - What a client gets right after it subscribes to a topic: *All known values* (every value ioBroker has), *Only retained values* (like other MQTT brokers, the default for new instances: only values that were published with the "retain" flag or set in ioBroker, so a command that was sent without "retain" is not repeated every time the device reconnects) or *Nothing*. *Only retained values* applies to **Publish own states on connect** too. Up to version 9.3.0 this was the checkbox "Publish states on subscribe": on becomes *All known values*, off becomes *Nothing*.
 - **Prefix for all topics** - if set, every sent topic will be prepended with this prefix, e.g., if prefix `iobroker/` all states will have names like `**iobroker**/mqtt/0/connected`
 - **Trace output for every message** - Debug outputs.
 - **Send states (ack=true) too** - Normally only the states/commands with `ack=false` will be sent to partner. If this flag is set, every state independent of ack will be sent to partner. 
-- **Use different topic names for set and get** - if active, so every state will have two topics: `adapter/instance/stateName` and `adapter/instance/stateName/set`. In this case, a topic with `/set` will be used to send non acknowledged commands (ack: false) and topic without `/set` to receive state updates (with ack: true). A client gets the commands it sent back in this mode, but not the values it reported itself (ack: true). A command reaches a client that subscribed to the `/set` topic, e.g. `zwave/+/+/set`.
+- **Use different topic names for set and get** - if active, so every state will have two topics: `adapter/instance/stateName` and `adapter/instance/stateName/set`. In this case, a topic with `/set` will be used to send non acknowledged commands (ack: false) and topic without `/set` to receive state updates (with ack: true). A client gets the commands it sent back in this mode, but not the values it reported itself (ack: true). A command reaches a client that subscribed to the `/set` topic, e.g. `zwave/+/+/set`. A MQTT 3.1.1 client also gets it if it subscribed only to the topic without `/set`.
 - **Delay before sending topics to clients after connect** - Pause between connection and when all topics will be sent to a client (if activated).
 - **Send delay** - Interval between packets by sending all topics (if activated). Used only by once after the connection establishment.
 - **Force clean session** - Overwrite the client settings and clear or keep the session.
@@ -74,18 +74,22 @@ The broker answers every client with the protocol level that client announced, s
 MQTT 3.1.1 clients can use the same instance at the same time. Nothing has to be configured for it.
 
 Supported MQTT 5 features:
-- Reason codes on CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK and UNSUBACK
+- Reason codes on CONNACK, PUBACK, PUBREC, PUBREL, PUBCOMP, SUBACK, UNSUBACK and DISCONNECT. A client that breaks the protocol learns why it is disconnected
+- **Payload Format Indicator, Content Type, Response Topic, Correlation Data and User Properties** - are passed on with the message, so clients can also use the request/response pattern of MQTT 5. A value that is changed in ioBroker has none of them
 - **Topic aliases** - up to 32 per connection, announced in the CONNACK
-- **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active
+- **Subscription option "No Local"** - a client does not get back what it published itself, even when "Use different topic names for set and get" is active. Without this option it gets its own messages like every other subscriber
 - **Subscription option "Retain Handling"** - `1` sends the value the broker already has only for a new subscription, not again when the client subscribes to the same filter once more, `2` tells the broker not to send the value it already has on subscribe, which otherwise happens when "Publish own states on connect" is enabled
 - **Subscription option "Retain As Published"** - the RETAIN flag of a message forwarded to a MQTT 5 subscriber follows the standard: a value the broker delivers because the subscription was just established is retained, everything forwarded afterwards has RETAIN `0` unless the subscription asked to keep the flag it was published with
-- **Session Expiry Interval** - replaces the "clean session" flag: `0` (or no value) ends the session with the connection, a larger value keeps it. The "Force clean session" setting still overrules it.
+- **Clean Start** and **Session Expiry Interval** - replace the "clean session" flag. "Clean Start" begins a new session instead of resuming the old one. The interval says how long the session is kept after the connection ended: `0` (or no value) ends it with the connection, a larger value keeps it for that time, at most 24 hours. The CONNACK names the interval if the broker uses another one than the client asked for, and the client can change it with its DISCONNECT. The "Force clean session" setting still overrules both
+- **Stored messages** - a client with a session gets every QoS 1/2 message that clients published while it was offline, at most the last 1000 and at most 10 MB. Of a value that ioBroker changed it gets the current one
+- **Payload** - a message of another client arrives exactly as it was published. MQTT 3.1.1 clients get the value that ioBroker made of it, e.g. `1` for `1.0`. What is sent on subscribe is always the current value of the state
+- **DISCONNECT with reason code** - with `0x04` the client asks for its last will although it disconnects itself
 - **Subscription identifiers** - a client learns on every message which of its subscriptions matched
 - **Message Expiry Interval** - a value whose lifetime has passed is no longer handed out on subscribe and is dropped from the queue of an offline client instead of being delivered late. Messages that are still alive carry their remaining lifetime. The ioBroker state itself is never deleted, only the delivery stops
 - **Will Delay Interval** - the last will is only published once the delay has passed and the client did not come back, so a short network hiccup does not announce a device as offline. The delay never outlives the session expiry interval
 - **Maximum Packet Size** - a message larger than what the client announced it accepts is dropped instead of being sent
 - **Receive Maximum** - the broker keeps at most as many QoS 1/2 messages unacknowledged as the client allows and sends the rest once a slot becomes free
-- **Shared subscriptions** - several clients subscribe to `$share/<group>/<filter>` and the broker hands every matching message to exactly one of them, round robin. Useful to spread the load over several instances of the same consumer. Groups are independent of each other and of normal subscriptions, so a message can reach one member of every group plus every normal subscriber. A shared subscription never receives the stored value on subscribe, and combining it with "No Local" is a protocol error, both as the standard requires
+- **Shared subscriptions** - several clients subscribe to `$share/<group>/<filter>` and the broker hands every matching message to exactly one of them, round robin. Useful to spread the load over several instances of the same consumer. Groups are independent of each other and of normal subscriptions, so a message can reach one member of every group plus every normal subscriber. A client with a stored session stays in its group while it is offline; it gets messages for later only if no other member is connected. A shared subscription never receives the stored value on subscribe, and combining it with "No Local" is a protocol error, both as the standard requires
 - **Enhanced authentication with SCRAM-SHA-256** - see below
 
 ### Enhanced authentication (SCRAM-SHA-256)
@@ -113,6 +117,13 @@ stores every value in the States DB and publishes with the flag the `Publish mes
 "retain" flag` setting defines, so a reconnecting client finds the last value. MQTT 5 clients get
 what the standard prescribes instead, which they can control themselves through "Retain Handling"
 and "Retain As Published".
+
+Three more rules of the standard only apply to MQTT 5 clients, because many MQTT 3.1.1 devices rely on
+the behaviour of the adapter: a MQTT 3.1.1 client does not get its own messages back (only with
+"Publish/update only in case of change" switched off and "Send states (ack=true) too" switched on), after being
+offline it gets only the newest message of each topic (a message that was already sent but not
+confirmed is repeated before it), and its last will is not published when it connects again while the
+broker still considers the old connection alive.
 
 ### Client settings
 - **Broker address (IP or host name)** - name or ip address of the broker/server. Like `localhost`.
@@ -260,6 +271,32 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) The port in the settings can no longer be higher than 65535
 - (@Schimi1983) `sendTo` with an unknown command, or with `test` without a message, is answered with an error instead of not at all
 - (@GermanBluefox) Redundant pair of js-controller: supports the mode `warm`. The instance already runs on the second host and takes over within a few seconds, without a port or a connection before that
+- (@Schimi1983) Server mode, MQTT 5: a client that connects with "Clean Start" gets a new session. Before, it still received the messages and subscriptions of its old one
+- (@Schimi1983) Server mode, MQTT 5: a session is kept as long as the client asked for (session expiry interval), at most 24 hours as before. Before, it was always kept for 24 hours
+- (@Schimi1983) Server mode, MQTT 5: the last will is published after a DISCONNECT with reason code 0x04, and a delayed one also when the client starts a new session. A DISCONNECT can change how long the session is kept
+- (@Schimi1983) Server mode, MQTT 5: a message with QoS 1 or 2 that is too large for the client no longer blocks the following messages
+- (@Schimi1983) Server mode: a client with a stored session gets every message it missed after the reconnect. Before, about half of them could stay behind when the client acknowledged quickly, new messages could overtake the old ones, and the first message of a new topic was not stored
+- (@Schimi1983) Server mode, MQTT 5: the message expiry interval, the "Receive Maximum" and the subscription identifiers also apply to the messages of a stored session, and an expired value is no longer sent to later subscribers
+- (@Schimi1983) Server mode, MQTT 5: a faulty CONNECT is rejected with the reason, and a malformed or too large packet ends the connection with a DISCONNECT that names the reason
+- (@Schimi1983) Server mode: the last will was sent as "[object Object]" when the connection broke right after the login, and a will delay above 24.8 days was never sent
+- (@Schimi1983) Server mode: a connection that was taken over by a new one could stay open when the device was no longer reachable
+- (@Schimi1983) Server mode: a subscription with `+` also gets topics with a dot in that level, e.g. `sensors/+/temp` gets `sensors/192.168.1.5/temp`. `+/+/+` no longer gets topics with only one level, `s/1/+` no longer gets `s/1.2`, and `#` no longer gets topics that start with `$` (they need their own subscription, e.g. `$SYS/#`)
+- (@Schimi1983) Server mode: `*` in a subscription is an ordinary character like in every other broker, no longer a wildcard. With a prefix, a subscription that starts with `+` or `#` is compared with the whole topic, prefix included
+- (@Schimi1983) Server mode: states whose ID contains `#`, `+` or spaces (e.g. of the Shelly adapter) also reach clients with a wildcard subscription
+- (@Schimi1983) Server mode: a topic without a value or with an empty text is no longer sent as an empty message on subscribe, on connect or with "Send all states again", because that means "deleted" in MQTT. A change to an empty text is still sent
+- (@Schimi1983) Server mode: the stored value that a client published is sent on subscribe with at most the QoS it was published with. Values from ioBroker keep the QoS of the subscription
+- (@Schimi1983) Server mode: with "Publish/update only in case of change" switched off, messages between clients are forwarded at once and with the QoS they were published with, also without "Send states (ack=true) too". Before, that setting was needed as well
+- (@Schimi1983) Server mode, MQTT 5: shared subscriptions (`$share/...`) continue after a reconnect, a message for offline members is stored only once, and the same filter can be subscribed normally and in several groups
+- (@Schimi1983) Server mode, MQTT 5: "No Local" no longer holds back changes made in ioBroker shortly after an own message, and "Publish own states on connect" respects "Retain Handling"
+- (@Schimi1983) Server mode, MQTT 5: a client that sends packets the standard does not allow is disconnected with the reason, and a message that is dropped (ignored or too long topic) is no longer confirmed as delivered
+- (@Schimi1983) Server mode, MQTT 5: a message of another client arrives exactly as it was published, e.g. `1.0` and not `1`
+- (@Schimi1983) Server mode, "Use different topic names for set and get": a MQTT 5 client gets commands only if its subscription matches the topic with `/set`, and a command for an offline client is delivered on the topic with `/set`, like for a connected one
+- (@Schimi1983) Server mode: a topic with `+` or `#` in its name is forwarded with `_` instead, and `sendMessage2Client` refuses such a topic. Other clients end the connection when they receive one
+- (@Schimi1983) Server mode, MQTT 5: content type, payload format, response topic, correlation data and user properties of a message reach the subscribers
+- (@Schimi1983) Server mode, MQTT 5: a client gets its own messages back like with every other broker, unless it subscribes with "No Local". Nothing changes for MQTT 3.1.1 clients
+- (@Schimi1983) Server mode, MQTT 5: an offline client gets all messages that were published in the meantime (at most 1000 and 10 MB) instead of only the newest one per topic, and the last will is published when a new connection takes over the old one. Nothing changes for MQTT 3.1.1
+- (@Schimi1983) Server mode: a topic that is stored as file also reaches offline clients with a stored session, and new subscribers if it was published as retained
+- (@Schimi1983) Server mode, WebSocket: the subprotocol `mqtt` is confirmed when a client offers several ones
 
 ### 9.6.0 (2026-12-18)
 - (@GermanBluefox) Reports to the system health of admin 8.4: a broker that refuses the login or a certificate (client mode) and clients with a wrong login (server mode)

@@ -83,6 +83,15 @@ packet, so each connection is answered on its own protocol level and MQTT 5 and 
 clients can share one instance; the MQTT 5 spelling of the acknowledgements is applied here
 alone, so callers keep passing the MQTT 3.1.1 shape.
 
+**`src/lib/protocol.ts`** — what the standard forbids although `mqtt-packet` can read it: invalid
+CONNECT packets (`findConnectError`, answered by `MQTTServer` with a CONNACK) and invalid packets
+after it (`findPacketError`, answered by `MqttConnection` with a DISCONNECT). Only MQTT 5 clients are
+disconnected; MQTT 3.1.1 has no reason codes, and devices in use would end up in a reconnect loop.
+
+In general MQTT 5 clients get what the standard says, while MQTT 3.1.1 clients keep the behaviour
+that devices rely on. `test/testServerProtocol.ts` checks both on the wire, with the raw client of
+`test/lib/rawClient.ts`.
+
 **`src/lib/scram.ts`** — server side of SCRAM-SHA-256 (RFC 7677) for the MQTT 5 enhanced
 authentication. Used by `MQTTServer` (`ScramExchange` per client) so the password is never
 sent over the connection.

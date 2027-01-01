@@ -187,6 +187,27 @@ export function idPattern2RegEx(pattern: string): string {
 }
 
 /**
+ * Builds the regular expression that compares a topic filter with a topic, level by level
+ * (MQTT-4.7.1-2, MQTT-4.7.1-3). A filter that starts with a wildcard does not match topics that start
+ * with "$" (MQTT-4.7.2-1).
+ *
+ * @param filter A valid topic filter, without "$share/<name>/"
+ * @returns The text of the regular expression
+ */
+export function topicFilter2RegEx(filter: MqttTopic): string {
+    const levels = filter.split('/');
+    // "a/#" includes the parent level "a"
+    const multiLevel = levels[levels.length - 1] === '#';
+    if (multiLevel) {
+        levels.pop();
+    }
+    const body = levels.map(level => (level === '+' ? '[^/]*' : level.replace(/[\\^$.*|?()[\]{}]/g, '\\$&'))).join('/');
+    const rest = multiLevel ? (levels.length ? '(/.*)?' : '.*') : '';
+
+    return `^${/^[+#]/.test(filter) ? '(?!\\$)' : ''}${body}${rest}$`;
+}
+
+/**
  * Checks a topic filter of a SUBSCRIBE: not empty, no U+0000, "#" only as the last level and
  * "+" only as a whole level (MQTT-4.7.1-2, MQTT-4.7.1-3, MQTT-4.7.3-1, MQTT-4.7.3-2).
  *
