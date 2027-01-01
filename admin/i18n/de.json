@@ -78,7 +78,7 @@
     "When WebSockets are enabled, two MQTT server are running, with the port for WebSockets incremented by one. For example, if the port is set to 8883, then the server with WebSockets runs on 8884, or if the port is 1883 (without SSL), then with Websockets it runs on 1884.": "Wenn WebSockets aktiviert sind, laufen zwei MQTT-Server: Der WebSocket-Server nutzt den nächsten Port. Bei Port 8883 läuft der WebSocket-Server zum Beispiel auf 8884, bei Port 1883 (ohne SSL) auf 1884.",
     "/path/to/root-ca.pem": "/path/to/root-ca.pem",
     "Client settings": "Client-Einstellungen",
-    "Server settings": "Server-Einstellungen",
+    "Server settings": "Servereinstellungen",
     "MQTT version": "MQTT-Version",
     "Protocol version used to connect to the broker. MQTT 5.0 adds reason codes, session and message expiry and topic aliases. If the broker rejects it, the adapter falls back to MQTT 3.1.1.": "Protokollversion für die Verbindung zum Broker. MQTT 5.0 bringt Reason Codes, Ablaufzeiten für Sitzungen und Nachrichten sowie Topic-Aliase. Lehnt der Broker sie ab, wechselt der Adapter auf MQTT 3.1.1.",
     "MQTT 3.1.1": "MQTT 3.1.1",
