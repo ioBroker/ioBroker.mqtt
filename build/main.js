@@ -32,6 +32,13 @@ class MQTT extends adapter_core_1.Adapter {
         this.config.maxTopicLength ||= 255;
         // Existing installations have no value stored => keep the previous behavior
         this.config.payloadParsing ||= 'full';
+        if (this.config.type === 'client') {
+            // it takes a moment, so the slave of a redundant pair has it before it takes over
+            // eslint-disable-next-line @typescript-eslint/no-require-imports -- the same as in main()
+            require('./lib/MQTTClient');
+        }
+        // On the slave of a redundant pair everything is loaded, but it connects when its host is the master
+        await this.redundancy?.whenActive?.();
         if (this.config.doNotCreateClientObjects) {
             // delete all server connection information
             const states = await this.getStatesAsync('info.clients.*');
@@ -310,7 +317,10 @@ class MQTT extends adapter_core_1.Adapter {
                 break;
             case 'test': {
                 // Try to connect to mqtt broker
-                if (obj.callback && obj.message) {
+                if (!obj.message) {
+                    this.answerInvalidMessage(obj, '{ url, port }');
+                }
+                else if (obj.callback) {
                     void this.testConnection(obj);
                 }
                 break;
@@ -323,6 +333,11 @@ class MQTT extends adapter_core_1.Adapter {
                         brokerProblem: this.client?.brokerProblem ?? null,
                         rejectedLogins: this.server?.rejectedLogins ?? {},
                     }), obj.callback);
+                }
+                break;
+            default:
+                if (obj.callback) {
+                    this.sendTo(obj.from, obj.command, { error: `Unknown command "${obj.command}"` }, obj.callback);
                 }
                 break;
         }
