@@ -79,8 +79,8 @@
     mqtt_message: "Nachricht",
     mqtt_retain: "Retain",
     mqtt_sendmessage: "MQTT-Nachricht",
-    mqtt_tooltip: "Sendet eine Nachricht an ein benutzerdefiniertes Thema",
-    mqtt_topic: "Thema (Topic)"
+    mqtt_tooltip: "Veröffentlicht eine Nachricht auf einem frei wählbaren Topic",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/en.json
@@ -89,7 +89,7 @@
     mqtt_message: "Message",
     mqtt_retain: "Retain",
     mqtt_sendmessage: "MQTT Message",
-    mqtt_tooltip: "Sends a message on a user defined topic",
+    mqtt_tooltip: "Publishes a message on a freely chosen topic",
     mqtt_topic: "Topic"
   };
 
@@ -98,9 +98,9 @@
     mqtt_anyInstance: "Todas las instancias",
     mqtt_message: "Mensaje",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQTT message",
-    mqtt_tooltip: "Enviar un mensaje sobre un tema definido por el usuario",
-    mqtt_topic: "Tema (Topic)"
+    mqtt_sendmessage: "Mensaje MQTT",
+    mqtt_tooltip: "Publica un mensaje en un topic elegido libremente",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/fr.json
@@ -109,8 +109,8 @@
     mqtt_message: "Message",
     mqtt_retain: "Retain",
     mqtt_sendmessage: "Message MQTT",
-    mqtt_tooltip: "Envoyer un message sur un sujet défini",
-    mqtt_topic: "Thème (Topic)"
+    mqtt_tooltip: "Publie un message sur un topic choisi librement",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/it.json
@@ -119,8 +119,8 @@
     mqtt_message: "Messaggio",
     mqtt_retain: "Retain",
     mqtt_sendmessage: "Messaggio MQTT",
-    mqtt_tooltip: "Invia un messaggio su un argomento definito dall'utente",
-    mqtt_topic: "Argomento (Topic)"
+    mqtt_tooltip: "Pubblica un messaggio su un topic a scelta",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/nl.json
@@ -128,19 +128,19 @@
     mqtt_anyInstance: "Alle instanties",
     mqtt_message: "Bericht",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQT",
-    mqtt_tooltip: "Stuur een bericht naar een gebruiker",
-    mqtt_topic: "Ondertiteling (Topic)"
+    mqtt_sendmessage: "MQTT-bericht",
+    mqtt_tooltip: "Publiceert een bericht op een vrij te kiezen topic",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/pl.json
   var pl_default = {
     mqtt_anyInstance: "Wszystkie instancje",
-    mqtt_message: "Message",
+    mqtt_message: "Wiadomość",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQTT",
-    mqtt_tooltip: "Wysyłanie wiadomości na temat użytkownika określonego tematu",
-    mqtt_topic: "Topi (Topic)"
+    mqtt_sendmessage: "Wiadomość MQTT",
+    mqtt_tooltip: "Publikuje wiadomość w dowolnie wybranym topiku",
+    mqtt_topic: "Topik"
   };
 
   // src-blockly/i18n/pt.json
@@ -148,9 +148,9 @@
     mqtt_anyInstance: "Todas as instâncias",
     mqtt_message: "Mensagem",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQTT mensagem",
-    mqtt_tooltip: "Enviar uma mensagem sobre um tópico definido pelo usuário",
-    mqtt_topic: "Assunto (Topic)"
+    mqtt_sendmessage: "Mensagem MQTT",
+    mqtt_tooltip: "Publica uma mensagem em um topic escolhido livremente",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/ru.json
@@ -158,29 +158,29 @@
     mqtt_anyInstance: "Все экземпляры",
     mqtt_message: "Сообщение",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQTT сообщение",
-    mqtt_tooltip: "Отправить сообщение на определенную тему пользователя",
-    mqtt_topic: "Тема (Topic)"
+    mqtt_sendmessage: "Сообщение MQTT",
+    mqtt_tooltip: "Публикует сообщение в произвольный Topic",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/uk.json
   var uk_default = {
-    mqtt_anyInstance: "Всі екземпляри",
-    mqtt_message: "Новини",
+    mqtt_anyInstance: "Усі екземпляри",
+    mqtt_message: "Повідомлення",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQTT повідомлення",
-    mqtt_tooltip: "Надіслати повідомлення на певну тему користувача",
-    mqtt_topic: "Головна (Topic)"
+    mqtt_sendmessage: "Повідомлення MQTT",
+    mqtt_tooltip: "Публікує повідомлення в довільно вибраний Topic",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/i18n/zh-cn.json
   var zh_cn_default = {
-    mqtt_anyInstance: "所有案件",
-    mqtt_message: "导 言",
+    mqtt_anyInstance: "所有实例",
+    mqtt_message: "消息",
     mqtt_retain: "Retain",
-    mqtt_sendmessage: "MQTT信息",
-    mqtt_tooltip: "关于用户界定专题的信息",
-    mqtt_topic: "议题 (Topic)"
+    mqtt_sendmessage: "MQTT 消息",
+    mqtt_tooltip: "在自由选择的 Topic 上发布消息",
+    mqtt_topic: "Topic"
   };
 
   // src-blockly/words.ts
