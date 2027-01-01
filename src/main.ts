@@ -42,6 +42,14 @@ class MQTT extends Adapter {
         // Existing installations have no value stored => keep the previous behavior
         this.config.payloadParsing ||= 'full';
 
+        if (this.config.type === 'client') {
+            // it takes a moment, so the slave of a redundant pair has it before it takes over
+            // eslint-disable-next-line @typescript-eslint/no-require-imports -- the same as in main()
+            require('./lib/MQTTClient');
+        }
+        // On the slave of a redundant pair everything is loaded, but it connects when its host is the master
+        await (this as { redundancy?: { whenActive?: () => Promise<void> } }).redundancy?.whenActive?.();
+
         if (this.config.doNotCreateClientObjects) {
             // delete all server connection information
             const states = await this.getStatesAsync('info.clients.*');
