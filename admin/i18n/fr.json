@@ -117,7 +117,7 @@
     "Create topics at start": "Créer des topics au démarrage",
     "createTopics_help": "Topics vers lesquels vous voulez envoyer, alors que rien n'y a encore été reçu (p. ex. le topic de commande d'un appareil). L'adaptateur crée leurs états au démarrage. Les états existants ne sont pas modifiés. Saisissez le topic comme l'appareil l'utilise, p. ex. shellies/plug1/relay/0/command.",
     "Topic": "Topic",
-    "Type": "Type",
+    "Type": "Taper",
     "Any": "Quelconque",
     "Number": "Nombre",
     "True/false": "Vrai/faux",
