@@ -236,6 +236,30 @@ describe('MQTT server protocol: will, login and end of a connection', function (
         assert.deepStrictEqual(watcher.messages(), ['end/delay=offline']);
     });
 
+    for (const clean of [true, false]) {
+        const name = clean ? 'a new session publishes the will' : 'the resumed session drops the will';
+        it(`MQTT 5: ${name} that still waits`, async () => {
+            const options = { clientId: `endWaiting${clean}`, protocolVersion: 5 as const, clean };
+            const properties = { sessionExpiryInterval: 60 };
+            const topic = `end/waiting${clean}`;
+            const client = await broker.connect({
+                ...options,
+                properties,
+                will: will(topic, { properties: { willDelayInterval: 30 } }),
+            });
+            client.close();
+            await wait(100);
+            assert.ok(broker.server.delayedWills[options.clientId], 'the will waits');
+            await broker.connect({ ...options, properties });
+            await wait(100);
+            assert.deepStrictEqual(
+                watcher.messages().filter(m => m.startsWith(topic)),
+                clean ? [`${topic}=offline`] : [],
+            );
+            assert.strictEqual(broker.server.delayedWills[options.clientId], undefined);
+        });
+    }
+
     it('MQTT 5: a very long will delay does not disturb the end of the connection', async () => {
         const maximum = 0xffffffff;
         const client = await broker.connect({

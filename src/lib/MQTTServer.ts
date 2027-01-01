@@ -324,7 +324,7 @@ export default class MQTTServer {
     private subscriptionMatches = new WeakMap<Record<string, MqttSubscription>, Map<string, MqttSubscription[]>>();
     // Wills whose "Will Delay Interval" has not passed yet, keyed by client id. A client that comes
     // back within the delay cancels its own will (MQTT-5.0 3.1.3.2.2).
-    private readonly delayedWills: Record<string, ioBroker.Timeout | undefined> = {};
+    private readonly delayedWills: Record<string, { timer: ioBroker.Timeout | undefined; send: () => void }> = {};
     /** Set by destroy(): the adapter is unloading and refuses new timers */
     private unloading = false;
     // MQTT 5 shared subscriptions (MQTT-5.0 4.8.2). Every group delivers a matching message to
@@ -465,7 +465,7 @@ export default class MQTTServer {
         // Pending wills must not fire into a torn down adapter. The sessions stay: the connections close
         // after this, and publishWill() needs them to tell a delayed will from one that is due now.
         for (const clientId of Object.keys(this.delayedWills)) {
-            this.adapter.clearTimeout(this.delayedWills[clientId]);
+            this.adapter.clearTimeout(this.delayedWills[clientId].timer);
             delete this.delayedWills[clientId];
         }
         // write the last changes of the retained topics (best effort, the adapter is unloading)
@@ -3253,9 +3253,9 @@ export default class MQTTServer {
         }
         this.adapter.log.debug(`Client [${client.id}] will is delayed by ${delay} seconds`);
         if (this.delayedWills[client.id]) {
-            this.adapter.clearTimeout(this.delayedWills[client.id]);
+            this.adapter.clearTimeout(this.delayedWills[client.id].timer);
         }
-        this.delayedWills[client.id] = this.adapter.setTimeout(send, delay * 1000);
+        this.delayedWills[client.id] = { timer: this.adapter.setTimeout(send, delay * 1000), send };
     }
 
     /**
@@ -3706,6 +3706,11 @@ export default class MQTTServer {
                             previous._willDelayInterval = 0;
                             this.publishWill(previous);
                         }
+                        // A will that still waits is due now when its session does not go on
+                        if (!sessionPresent && this.delayedWills[client.id]) {
+                            this.adapter.clearTimeout(this.delayedWills[client.id].timer);
+                            this.delayedWills[client.id].send();
+                        }
 
                         client.connack({
                             returnCode: 0,
@@ -3744,7 +3749,7 @@ export default class MQTTServer {
                         // The client is back before its will was published, so it must not be sent
                         // any more (MQTT-5.0 3.1.3.2.2).
                         if (this.delayedWills[client.id]) {
-                            this.adapter.clearTimeout(this.delayedWills[client.id]);
+                            this.adapter.clearTimeout(this.delayedWills[client.id].timer);
                             delete this.delayedWills[client.id];
                             this.adapter.log.debug(`Client [${client.id}] reconnected, its delayed will is dropped`);
                         }

@@ -270,7 +270,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) `sendTo` with an unknown command, or with `test` without a message, is answered with an error instead of not at all
 - (@Schimi1983) Server mode, MQTT 5: a client that connects with "Clean Start" gets a new session. Before, it still received the messages and subscriptions of its old one
 - (@Schimi1983) Server mode, MQTT 5: a session is kept as long as the client asked for (session expiry interval), at most 24 hours as before. Before, it was always kept for 24 hours
-- (@Schimi1983) Server mode, MQTT 5: the last will is published after a DISCONNECT with reason code 0x04, and a DISCONNECT can change how long the session is kept
+- (@Schimi1983) Server mode, MQTT 5: the last will is published after a DISCONNECT with reason code 0x04, and a delayed one also when the client starts a new session. A DISCONNECT can change how long the session is kept
 - (@Schimi1983) Server mode, MQTT 5: a message with QoS 1 or 2 that is too large for the client no longer blocks the following messages
 - (@Schimi1983) Server mode: a client with a stored session gets every message it missed after the reconnect. Before, about half of them could stay behind when the client acknowledged quickly, new messages could overtake the old ones, and the first message of a new topic was not stored
 - (@Schimi1983) Server mode, MQTT 5: the message expiry interval, the "Receive Maximum" and the subscription identifiers also apply to the messages of a stored session, and an expired value is no longer sent to later subscribers
