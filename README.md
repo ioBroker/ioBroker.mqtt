@@ -269,6 +269,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 - (@Schimi1983) Completed the translations of the settings in Spanish, French, Italian, Dutch, Polish and Portuguese
 - (@Schimi1983) The port in the settings can no longer be higher than 65535
 - (@Schimi1983) `sendTo` with an unknown command, or with `test` without a message, is answered with an error instead of not at all
+- (@GermanBluefox) Redundant pair of js-controller: supports the mode `warm`. The instance already runs on the second host and takes over within a few seconds, without a port or a connection before that
 - (@Schimi1983) Server mode, MQTT 5: a client that connects with "Clean Start" gets a new session. Before, it still received the messages and subscriptions of its old one
 - (@Schimi1983) Server mode, MQTT 5: a session is kept as long as the client asked for (session expiry interval), at most 24 hours as before. Before, it was always kept for 24 hours
 - (@Schimi1983) Server mode, MQTT 5: the last will is published after a DISCONNECT with reason code 0x04, and a delayed one also when the client starts a new session. A DISCONNECT can change how long the session is kept
