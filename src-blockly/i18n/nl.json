@@ -2,7 +2,7 @@
     "mqtt_anyInstance": "Alle instanties",
     "mqtt_message": "Bericht",
     "mqtt_retain": "Retain",
-    "mqtt_sendmessage": "MQT",
-    "mqtt_tooltip": "Stuur een bericht naar een gebruiker",
-    "mqtt_topic": "Ondertiteling (Topic)"
+    "mqtt_sendmessage": "MQTT-bericht",
+    "mqtt_tooltip": "Publiceert een bericht op een vrij te kiezen topic",
+    "mqtt_topic": "Topic"
 }

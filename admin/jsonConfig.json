@@ -12,7 +12,7 @@
                         { "value": "client", "label": "Client" },
                         { "value": "server", "label": "Server" }
                     ],
-                    "label": "IP",
+                    "label": "Type:",
                     "xs": 12,
                     "sm": 12,
                     "md": 6,
