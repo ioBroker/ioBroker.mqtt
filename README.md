@@ -264,6 +264,7 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 
 ## Changelog
 ### **WORK IN PROGRESS**
+- (@Schimi1983) **Breaking changes in server mode:** subscriptions and messages follow the MQTT standard, details in the entries below. Please check the subscriptions of your devices. Client mode is not affected
 - (@Schimi1983) Updated the WebSocket library `ws`, which fixes two vulnerabilities (CVE-2026-162250, CVE-2026-162251). With WebSockets and SSL in server mode, a client could block the instance without a login
 - (@Apollon77) Revised all texts and the translations
 - (@Schimi1983) The page of the adapter on iobroker.net shows the current documentation

@@ -296,7 +296,7 @@ class MQTT extends adapter_core_1.Adapter {
                 }
                 else if (this.server) {
                     this.log.debug(`Sending message from server to clients ${obj.message.id}: ${obj.message.state} ...`);
-                    this.server.onStateChange(obj.message.id, obj.message.state);
+                    this.server.sendState(obj.message.id, obj.message.state);
                     if (obj.callback) {
                         this.sendTo(obj.from, obj.command, { result: true }, obj.callback);
                     }
