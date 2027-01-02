@@ -3,6 +3,19 @@
     "name": "mqtt",
     "version": "10.0.0",
     "news": {
+      "10.0.1": {
+        "en": "Server mode: more robust handling of unusual client IDs and topics",
+        "de": "Server-Modus: Ungewöhnliche Client-IDs und Topics werden robuster verarbeitet",
+        "ru": "Режим сервера: более надёжная обработка необычных ID клиентов и Topics",
+        "pt": "Modo servidor: tratamento mais robusto de IDs de cliente e topics incomuns",
+        "nl": "Servermodus: robuustere verwerking van ongebruikelijke client-ID's en topics",
+        "fr": "Mode serveur : traitement plus robuste des ID de client et des topics inhabituels",
+        "it": "Modalità server: gestione più robusta di ID client e topic insoliti",
+        "es": "Modo servidor: tratamiento más robusto de ID de cliente y topics poco habituales",
+        "pl": "Tryb serwera: bardziej niezawodna obsługa nietypowych ID klientów i topików",
+        "uk": "Режим сервера: надійніша обробка незвичних ID клієнтів і Topic",
+        "zh-cn": "服务器模式：对不常见的客户端 ID 和 Topic 的处理更加稳健"
+      },
       "10.0.0": {
         "en": "Server mode follows the MQTT 5 standard. Some subscriptions and messages behave differently, e.g. `*` is no longer a wildcard in the subscriptions of the devices: see the note at the update and the changelog\nServer mode: the messages stored for a client all arrive in order after the reconnect\nUpdated the library `ws`, which fixes two vulnerabilities in server mode with WebSockets and SSL\nRedundant pair of js-controller: supports the mode `warm`\nRevised all texts and the translations",
         "de": "Der Server-Modus folgt dem MQTT-5-Standard. Einige Abonnements und Nachrichten verhalten sich anders, z. B. ist `*` in den Abonnements der Geräte kein Platzhalter mehr: siehe Hinweis beim Update und Changelog\nServer-Modus: Die für einen Client gespeicherten Nachrichten kommen nach dem Wiederverbinden alle und in der richtigen Reihenfolge an\nBibliothek `ws` aktualisiert, behebt zwei Sicherheitslücken im Server-Modus mit WebSockets und SSL\nRedundantes Paar von js-controller: unterstützt den Modus `warm`\nAlle Texte und die Übersetzungen überarbeitet",

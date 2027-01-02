@@ -260,6 +260,32 @@ describe('MQTT server protocol: will, login and end of a connection', function (
         });
     }
 
+    for (const version of [4, 5] as const) {
+        for (const name of ['constructor', 'toString']) {
+            it(`MQTT ${version === 5 ? '5' : '3.1.1'}: "${name}" is an ordinary client id and topic`, async () => {
+                const options = {
+                    clientId: name,
+                    protocolVersion: version,
+                    clean: false,
+                    properties: version === 5 ? { sessionExpiryInterval: 60 } : undefined,
+                };
+                const client = await broker.connect({ ...options, will: will(name) });
+                await client.subscribe(name, 1);
+                const publisher = await broker.connect({ clientId: `endName${version}`, protocolVersion: version });
+                publisher.connection.publish({ topic: name, payload: `v${version}`, qos: 1, messageId: 1 });
+                await wait(100);
+                assert.ok(client.messages().includes(`${name}=v${version}`));
+                client.close();
+                await wait(50);
+                const again = await broker.connect(options);
+                assert.strictEqual(again.of('connack')[0].sessionPresent, true);
+                const fresh = await broker.connect({ clientId: `endFresh${version}${name}`, protocolVersion: 5 });
+                assert.strictEqual(fresh.of('connack')[0]?.reasonCode, 0);
+                again.connection.disconnect({ reasonCode: 0 });
+            });
+        }
+    }
+
     it('MQTT 5: a very long will delay does not disturb the end of the connection', async () => {
         const maximum = 0xffffffff;
         const client = await broker.connect({

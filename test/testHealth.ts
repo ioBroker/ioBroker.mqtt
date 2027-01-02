@@ -123,7 +123,7 @@ describe('Findings for the system health of admin', function () {
             assert.strictEqual(server.rejectedLogins['sensor-1'].ip.endsWith('127.0.0.1'), true);
 
             assert.strictEqual(await login('secret'), true);
-            assert.deepStrictEqual(server.rejectedLogins, {});
+            assert.deepStrictEqual(Object.keys(server.rejectedLogins), []);
         });
     });
 });
