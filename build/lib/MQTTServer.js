@@ -71,11 +71,12 @@ class MQTTServer {
     server = null;
     serverWs = null;
     serverForWs = null;
-    clients = {};
+    // The keys of these tables are client ids and topics, so they are created without a prototype
+    clients = Object.create(null);
     /** Topics whose object is still being looked up or created, see checkObject() */
     pendingObjects = new Map();
-    topic2id = {};
-    id2topic = {};
+    topic2id = Object.create(null);
+    id2topic = Object.create(null);
     /** Set by the first subscription that needs them, see loadTopics() */
     topicsLoaded;
     /**
@@ -85,20 +86,20 @@ class MQTTServer {
     idsWithoutObject = new Map();
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
-    resolvedTopics = {};
+    resolvedTopics = Object.create(null);
     // Topics ignored for their length, so the warning comes once per topic and not with every value
-    tooLongTopics = {};
+    tooLongTopics = Object.create(null);
     // What came with the PUBLISH that set the current value of a state. The change comes back through
     // `onStateChange`, and a forwarded message must not get a higher QoS than it was published with
     // (MQTT-3.8.4-6, #715) and expires with it. Dropped when the value is changed in ioBroker.
-    published = {};
+    published = Object.create(null);
     // Per subscription set of a client or session (its `_subs`, shared by both), which subscriptions
     // match a state ID, see matchingSubscriptions(). Dropped whenever the client subscribes or
     // unsubscribes.
     subscriptionMatches = new WeakMap();
     // Wills whose "Will Delay Interval" has not passed yet, keyed by client id. A client that comes
     // back within the delay cancels its own will (MQTT-5.0 3.1.3.2.2).
-    delayedWills = {};
+    delayedWills = Object.create(null);
     /** Set by destroy(): the adapter is unloading and refuses new timers */
     unloading = false;
     // MQTT 5 shared subscriptions (MQTT-5.0 4.8.2). Every group delivers a matching message to
@@ -107,9 +108,9 @@ class MQTTServer {
     // expensive derivation is done on first use only, so authenticating stays cheap.
     scramSalt = (0, scram_1.createSalt)();
     scramSaltedPassword = null;
-    sharedGroups = {};
+    sharedGroups = Object.create(null);
     messageId = 1;
-    persistentSessions = {};
+    persistentSessions = Object.create(null);
     resendTimer = null;
     /** Sends all states again every "republishInterval" seconds (#371) */
     republishTimer = null;
@@ -117,13 +118,13 @@ class MQTTServer {
     idleTimer = null;
     /** Every open connection, also those that did not send a CONNECT yet */
     connections = new Set();
-    verifiedObjects = {};
+    verifiedObjects = Object.create(null);
     updateClientsTimeout;
     clientsCleanupTimer = null;
     /** Per address the failed TLS handshake that was last logged as warning (see onTlsClientError) */
     tlsErrorsLogged = new Map();
     /** Clients whose login was refused recently, by client id: reported to the system health of admin */
-    rejectedLogins = {};
+    rejectedLogins = Object.create(null);
     updateClientsRunning = false;
     updateClientsRestart = false;
     ignoredTopicsRegexes = [];
@@ -2167,8 +2168,8 @@ class MQTTServer {
         else if (filter.includes('+')) {
             await this.loadTopics();
         }
-        const subs = (client._subs ||= {});
-        const subsID = (client._subsID ||= {});
+        const subs = (client._subs ||= Object.create(null));
+        const subsID = (client._subsID ||= Object.create(null));
         const current = this.clients[client.id];
         if ((current && current !== client) || (current ?? this.persistentSessions[client.id])?._subs !== subs) {
             // The connection ended meanwhile, and its session too or another connection has taken it over.
@@ -2884,8 +2885,8 @@ class MQTTServer {
                         session = lifetime
                             ? {
                                 id: client.id,
-                                _subsID: {},
-                                _subs: {},
+                                _subsID: Object.create(null),
+                                _subs: Object.create(null),
                                 _messages: [],
                                 lastSeen: 0,
                                 lifetime,
