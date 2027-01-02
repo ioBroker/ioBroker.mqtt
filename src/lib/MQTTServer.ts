@@ -289,7 +289,8 @@ export default class MQTTServer {
     private server: Server | null = null;
     private serverWs: WsServer | null = null;
     private serverForWs: HttpHttpsServer | null = null;
-    private readonly clients: { [clientID: string]: MqttClientConnection } = {};
+    // The keys of these tables are client ids and topics, so they are created without a prototype
+    private readonly clients: { [clientID: string]: MqttClientConnection } = Object.create(null);
     /** Topics whose object is still being looked up or created, see checkObject() */
     private readonly pendingObjects = new Map<MqttTopic, Promise<void>>();
     private readonly topic2id: Record<
@@ -300,8 +301,8 @@ export default class MQTTServer {
             id: string;
             isAck?: boolean;
         }
-    > = {};
-    private readonly id2topic: Record<string, MqttTopic> = {};
+    > = Object.create(null);
+    private readonly id2topic: Record<string, MqttTopic> = Object.create(null);
     /** Set by the first subscription that needs them, see loadTopics() */
     private topicsLoaded: Promise<void> | undefined;
     /**
@@ -311,20 +312,21 @@ export default class MQTTServer {
     private readonly idsWithoutObject = new Map<string, number>();
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
-    private readonly resolvedTopics: Record<MqttTopic, true> = {};
+    private readonly resolvedTopics: Record<MqttTopic, true> = Object.create(null);
     // Topics ignored for their length, so the warning comes once per topic and not with every value
-    private readonly tooLongTopics: Record<MqttTopic, true> = {};
+    private readonly tooLongTopics: Record<MqttTopic, true> = Object.create(null);
     // What came with the PUBLISH that set the current value of a state. The change comes back through
     // `onStateChange`, and a forwarded message must not get a higher QoS than it was published with
     // (MQTT-3.8.4-6, #715) and expires with it. Dropped when the value is changed in ioBroker.
-    private readonly published: Record<string, PublishInfo> = {};
+    private readonly published: Record<string, PublishInfo> = Object.create(null);
     // Per subscription set of a client or session (its `_subs`, shared by both), which subscriptions
     // match a state ID, see matchingSubscriptions(). Dropped whenever the client subscribes or
     // unsubscribes.
     private subscriptionMatches = new WeakMap<Record<string, MqttSubscription>, Map<string, MqttSubscription[]>>();
     // Wills whose "Will Delay Interval" has not passed yet, keyed by client id. A client that comes
     // back within the delay cancels its own will (MQTT-5.0 3.1.3.2.2).
-    private readonly delayedWills: Record<string, { timer: ioBroker.Timeout | undefined; send: () => void }> = {};
+    private readonly delayedWills: Record<string, { timer: ioBroker.Timeout | undefined; send: () => void }> =
+        Object.create(null);
     /** Set by destroy(): the adapter is unloading and refuses new timers */
     private unloading = false;
     // MQTT 5 shared subscriptions (MQTT-5.0 4.8.2). Every group delivers a matching message to
@@ -333,11 +335,12 @@ export default class MQTTServer {
     // expensive derivation is done on first use only, so authenticating stays cheap.
     private readonly scramSalt = createSalt();
     private scramSaltedPassword: Promise<Buffer> | null = null;
-    private readonly sharedGroups: Record<string, TopicFilter & { members: string[]; cursor: number }> = {};
+    private readonly sharedGroups: Record<string, TopicFilter & { members: string[]; cursor: number }> =
+        Object.create(null);
     private messageId = 1;
     private persistentSessions: {
         [clientId: string]: PersistentSession;
-    } = {};
+    } = Object.create(null);
     private resendTimer: ioBroker.Interval | undefined | null = null;
     /** Sends all states again every "republishInterval" seconds (#371) */
     private republishTimer: ioBroker.Interval | undefined | null = null;
@@ -345,13 +348,13 @@ export default class MQTTServer {
     private idleTimer: ioBroker.Interval | undefined | null = null;
     /** Every open connection, also those that did not send a CONNECT yet */
     private readonly connections = new Set<MqttClientConnection>();
-    private readonly verifiedObjects = {};
+    private readonly verifiedObjects = Object.create(null);
     private updateClientsTimeout: ioBroker.Timeout | undefined;
     private clientsCleanupTimer: ioBroker.Interval | undefined | null = null;
     /** Per address the failed TLS handshake that was last logged as warning (see onTlsClientError) */
     private readonly tlsErrorsLogged = new Map<string, string>();
     /** Clients whose login was refused recently, by client id: reported to the system health of admin */
-    public readonly rejectedLogins: Record<string, RejectedLogin> = {};
+    public readonly rejectedLogins: Record<string, RejectedLogin> = Object.create(null);
     private updateClientsRunning = false;
     private updateClientsRestart = false;
 
@@ -2805,8 +2808,8 @@ export default class MQTTServer {
             await this.loadTopics();
         }
 
-        const subs = (client._subs ||= {});
-        const subsID = (client._subsID ||= {});
+        const subs = (client._subs ||= Object.create(null));
+        const subsID = (client._subsID ||= Object.create(null));
         const current = this.clients[client.id];
         if ((current && current !== client) || (current ?? this.persistentSessions[client.id])?._subs !== subs) {
             // The connection ended meanwhile, and its session too or another connection has taken it over.
@@ -3663,8 +3666,8 @@ export default class MQTTServer {
                             session = lifetime
                                 ? {
                                       id: client.id,
-                                      _subsID: {},
-                                      _subs: {},
+                                      _subsID: Object.create(null),
+                                      _subs: Object.create(null),
                                       _messages: [],
                                       lastSeen: 0,
                                       lifetime,

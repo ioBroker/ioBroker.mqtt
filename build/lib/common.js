@@ -5,6 +5,7 @@ exports.findIdForTopic = findIdForTopic;
 exports.parseSharedTopic = parseSharedTopic;
 exports.pattern2RegEx = pattern2RegEx;
 exports.idPattern2RegEx = idPattern2RegEx;
+exports.topicFilter2RegEx = topicFilter2RegEx;
 exports.isValidTopicFilter = isValidTopicFilter;
 exports.clientId2objectId = clientId2objectId;
 exports.topicListPattern2RegEx = topicListPattern2RegEx;
@@ -181,6 +182,25 @@ function idPattern2RegEx(pattern) {
             .join('.*'))
         .join('\\.');
     return `^${body}${multiLevel ? '(\\..*)?' : ''}$`;
+}
+/**
+ * Builds the regular expression that compares a topic filter with a topic, level by level
+ * (MQTT-4.7.1-2, MQTT-4.7.1-3). A filter that starts with a wildcard does not match topics that start
+ * with "$" (MQTT-4.7.2-1).
+ *
+ * @param filter A valid topic filter, without "$share/<name>/"
+ * @returns The text of the regular expression
+ */
+function topicFilter2RegEx(filter) {
+    const levels = filter.split('/');
+    // "a/#" includes the parent level "a"
+    const multiLevel = levels[levels.length - 1] === '#';
+    if (multiLevel) {
+        levels.pop();
+    }
+    const body = levels.map(level => (level === '+' ? '[^/]*' : level.replace(/[\\^$.*|?()[\]{}]/g, '\\$&'))).join('/');
+    const rest = multiLevel ? (levels.length ? '(/.*)?' : '.*') : '';
+    return `^${/^[+#]/.test(filter) ? '(?!\\$)' : ''}${body}${rest}$`;
 }
 /**
  * Checks a topic filter of a SUBSCRIBE: not empty, no U+0000, "#" only as the last level and

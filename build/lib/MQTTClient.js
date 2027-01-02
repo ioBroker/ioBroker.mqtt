@@ -58,20 +58,20 @@ const CLIENT_CERTIFICATE_HINT = 'The broker requires a client certificate or ref
     'of this client and its private key ("Public certificate", "Private certificate") in the instance settings.';
 class MQTTClient {
     client = null;
-    topic2id = {};
-    id2topic = {};
+    topic2id = Object.create(null);
+    id2topic = Object.create(null);
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
-    resolvedTopics = {};
+    resolvedTopics = Object.create(null);
     // Topics ignored for their length, so the warning comes once per topic and not with every value
-    tooLongTopics = {};
-    queueFullLogged = {};
+    tooLongTopics = Object.create(null);
+    queueFullLogged = Object.create(null);
     // Loop protection (#414): values written to a state because they were received from the broker,
     // keyed by state id, together with the time they were received. Used to suppress echoing them back.
-    lastReceived = {};
+    lastReceived = Object.create(null);
     // The last state change handled per id. Overlapping subscriptions (e.g. the own namespace and a
     // publish pattern inside it) make js-controller with Redis deliver the same change twice (#746).
-    lastStateChange = {};
+    lastStateChange = Object.create(null);
     namespaceRegEx;
     connected = false;
     // Protocol level to connect with. Starts at the configured one and is lowered to MQTT 3.1.1
@@ -90,7 +90,7 @@ class MQTTClient {
     brokerProblem = null;
     /** After the broker refused the login, the next attempt comes not earlier than this (in ms) */
     authErrorReconnectPeriod = 60_000;
-    verifiedObjects = {};
+    verifiedObjects = Object.create(null);
     ignoredTopicsRegexes = [];
     ignoredTopics;
     binaryTopicsRegexes = [];

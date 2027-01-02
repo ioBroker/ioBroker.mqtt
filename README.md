@@ -263,7 +263,11 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 -->
 
 ## Changelog
-### **WORK IN PROGRESS**
+### 10.0.1 (2027-01-02)
+- (@Schimi1983) Server mode: more robust handling of unusual client IDs and topics
+
+### 10.0.0 (2027-01-02)
+- (@Schimi1983) **Breaking changes in server mode:** subscriptions and messages follow the MQTT standard, details in the entries below. Please check the subscriptions of your devices. Client mode is not affected
 - (@Schimi1983) Updated the WebSocket library `ws`, which fixes two vulnerabilities (CVE-2026-162250, CVE-2026-162251). With WebSockets and SSL in server mode, a client could block the instance without a login
 - (@Apollon77) Revised all texts and the translations
 - (@Schimi1983) The page of the adapter on iobroker.net shows the current documentation
@@ -307,15 +311,6 @@ In server mode, a message with QoS 1 or 2 that a client has not confirmed is sen
 
 ### 9.5.1 (2026-12-14)
 - (@Schimi1983) Client mode: fixed an endless loop since 9.4.0 when a "publish" pattern lies inside the own instance (e.g. `mqtt.0.devices.*`) and own states are subscribed: received values were sent back to the broker again and again, until the adapter ran out of memory (#746)
-
-### 9.5.0 (2026-12-12)
-- (@Schimi1983) Server mode: MQTT over WebSocket now uses the WebSocket support of `ws` directly instead of the outdated package `websocket-stream`, which pulled in an old `ws` with known security issues. Nothing changes for users
-
-### 9.5.0-alpha.0 (2026-12-12)
-- (@Schimi1983) Server mode: no more warnings "setTimeout called, but adapter is shutting down" when the instance stops while devices are connected
-- (@Schimi1983) New setting "Value from JSON attribute": for devices that send e.g. `{"value": 21.5}`, only the value of this attribute is stored (empty = off, the default) (#458)
-- (@Schimi1983) New table "Create topics at start": the states of these topics are created when the instance starts, so a command topic can be written to before anything was received on it (#402)
-- (@Schimi1983) New instances start with *Only retained values* for "On subscribe send" (like other MQTT brokers, so a command is not repeated on every reconnect) and, in client mode, with MQTT 5.0 (falls back to 3.1.1 if the broker does not support it). Existing instances keep their settings (#735)
 
 [Older changelogs can be found there](CHANGELOG_OLD.md)
 

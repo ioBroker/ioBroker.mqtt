@@ -48,9 +48,9 @@ export default class AdapterSimulator {
         error: (text: string) => void;
     };
 
-    #objects: Record<string, ioBroker.Object> = {};
-    #states: Record<string, ioBroker.State> = {};
-    #files: Record<string, Buffer> = {};
+    #objects: Record<string, ioBroker.Object> = Object.create(null);
+    #states: Record<string, ioBroker.State> = Object.create(null);
+    #files: Record<string, Buffer> = Object.create(null);
 
     constructor(config?: AdapterConfig) {
         this.namespace = 'mqtt.0';
@@ -284,9 +284,9 @@ export default class AdapterSimulator {
     }
 
     clearAll(): void {
-        this.#objects = {};
-        this.#states = {};
-        this.#files = {};
+        this.#objects = Object.create(null);
+        this.#states = Object.create(null);
+        this.#files = Object.create(null);
     }
 
     setTimeout(func: (...args: any[]) => void, time: number, ...args: any[]): NodeJS.Timeout {

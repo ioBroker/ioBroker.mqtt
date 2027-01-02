@@ -98,20 +98,20 @@ export default class MQTTClient {
             /** The topic gets no object (e.g. "Do not create new objects"), its messages are dropped */
             ignored?: boolean;
         }
-    > = {};
-    private readonly id2topic: Record<string, MqttTopic> = {};
+    > = Object.create(null);
+    private readonly id2topic: Record<string, MqttTopic> = Object.create(null);
     // Topics for which `resolveTopicId` already scanned the published states, so the scan runs
     // at most once per topic.
-    private readonly resolvedTopics: Record<MqttTopic, true> = {};
+    private readonly resolvedTopics: Record<MqttTopic, true> = Object.create(null);
     // Topics ignored for their length, so the warning comes once per topic and not with every value
-    private readonly tooLongTopics: Record<MqttTopic, true> = {};
-    private readonly queueFullLogged: Record<MqttTopic, true> = {};
+    private readonly tooLongTopics: Record<MqttTopic, true> = Object.create(null);
+    private readonly queueFullLogged: Record<MqttTopic, true> = Object.create(null);
     // Loop protection (#414): values written to a state because they were received from the broker,
     // keyed by state id, together with the time they were received. Used to suppress echoing them back.
-    private readonly lastReceived: Record<string, { val: string; ts: number }[]> = {};
+    private readonly lastReceived: Record<string, { val: string; ts: number }[]> = Object.create(null);
     // The last state change handled per id. Overlapping subscriptions (e.g. the own namespace and a
     // publish pattern inside it) make js-controller with Redis deliver the same change twice (#746).
-    private readonly lastStateChange: Record<string, ioBroker.State> = {};
+    private readonly lastStateChange: Record<string, ioBroker.State> = Object.create(null);
     private readonly namespaceRegEx: RegExp;
     private connected = false;
     // Protocol level to connect with. Starts at the configured one and is lowered to MQTT 3.1.1
@@ -130,7 +130,7 @@ export default class MQTTClient {
     public brokerProblem: BrokerProblem | null = null;
     /** After the broker refused the login, the next attempt comes not earlier than this (in ms) */
     private authErrorReconnectPeriod = 60_000;
-    private readonly verifiedObjects = {};
+    private readonly verifiedObjects = Object.create(null);
 
     private readonly ignoredTopicsRegexes: RegExp[] = [];
     private readonly ignoredTopics: string[];
